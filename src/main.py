@@ -25,9 +25,9 @@ from config import (
     REFERENCE_FPS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
+    SCALE,
     SETTINGS_SPEC,
     TEXT_MARGIN,
-    UI_SCALE,
     USER_GOAL_POS,
     WHITE,
     Settings,
@@ -66,7 +66,7 @@ def fitted_font(size, text):
     """Scale a design font size to the window, shrinking it to fit the width."""
     key = (size, text)
     if key not in _FITTED_SIZES:
-        font_size = max(MIN_FONT_SIZE, round(size * UI_SCALE))
+        font_size = max(MIN_FONT_SIZE, round(size * SCALE))
         limit = SCREEN_WIDTH * (1 - 2 * TEXT_MARGIN)
         while font_size > MIN_FONT_SIZE and get_font(font_size).size(text)[0] > limit:
             font_size -= 1
@@ -274,7 +274,7 @@ class Match:
         screen.fill(WHITE)
         pygame.draw.line(
             screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT),
-            max(1, round(5 * UI_SCALE)),
+            max(1, round(5 * SCALE)),
         )
         pygame.draw.rect(screen, RED, (0, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT))
         pygame.draw.rect(

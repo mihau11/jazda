@@ -199,7 +199,7 @@ class PuckCollisionTest(unittest.TestCase):
         self.player = UserPlayer(self.settings, ZONES['user']['left_attack'])
 
     def test_puck_bounces_off_a_skater(self):
-        self.puck.x = self.player.x + 5
+        self.puck.x = self.player.x + (self.player.radius + self.puck.radius) * 0.5
         self.puck.y = self.player.y
         self.puck.dx, self.puck.dy = -10.0, 0.0
 
@@ -213,7 +213,7 @@ class PuckCollisionTest(unittest.TestCase):
         with mock.patch('classes.time.time', clock):
             self.puck.x, self.puck.y = self.player.x, self.player.y
             self.player.strike(self.puck, 10, 0)
-            self.puck.x = self.player.x + 5
+            self.puck.x = self.player.x + (self.player.radius + self.puck.radius) * 0.5
             self.assertFalse(self.player.collide_with_puck(self.puck))
 
             clock.advance(config.CONTACT_GRACE + 0.01)
@@ -271,7 +271,7 @@ class AIPlayerTest(unittest.TestCase):
 
     def test_shoots_at_goal_when_it_is_the_closest_option(self):
         self.player.x, self.player.y = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
-        self.puck.x, self.puck.y = self.player.x + 5, self.player.y
+        self.puck.x, self.puck.y = self.player.x + self.player.radius, self.player.y
         self.player.handle_striking(self.puck, config.USER_GOAL_POS, [self.player])
         self.assertLess(self.puck.dx, 0)  # toward the left-hand goal
 

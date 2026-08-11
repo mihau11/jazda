@@ -41,15 +41,25 @@ and quits with `ESC`.
 
 ## Window size
 
-Set `SCREEN_WIDTH` / `SCREEN_HEIGHT` at the top of `src/config.py`. The menus
-scale with the window height, any line too wide for the window is shrunk to
-fit, and text blocks are positioned by their centre and stacked by measured
-height — so nothing clips or overlaps at any size or aspect ratio (verified
-from 480×800 through 1200×800).
+Set `SCREEN_WIDTH` / `SCREEN_HEIGHT` at the top of `src/config.py`. Everything
+scales from there, so the game looks and plays the same at any size:
 
-Skater, puck and goalie sizes stay in absolute pixels, so a much smaller window
-makes for a more crowded rink. Those are all in the settings menu (`S`) if you
-want to scale them down to match.
+* **Lengths** — skater and puck radii, goalie size, goal depth, strike reach —
+  are written for a reference window (`DESIGN_HEIGHT`) and scaled through
+  `scale_px()` / `scale_int()`.
+* **Speeds** scale the same way, so the puck still takes the same time to cross
+  the rink and a match runs to roughly the same length.
+* **Menus** scale with the window height; any line too wide is shrunk until it
+  fits, and text blocks are positioned by their centre and stacked by measured
+  height, so nothing clips or overlaps at any aspect ratio.
+* **Settings ranges** scale alongside their defaults, so the menu never clamps
+  a scaled value back to an unscaled bound.
+
+Verified from 400×200 through 1920×1080.
+
+On a very small window the whole-pixel rounding compresses some ratios — at
+400×200 both user and AI speed land on 2, so your only edge is the boost. The
+settings menu (`S`) is there to fine-tune.
 
 ## Notes on the simulation
 

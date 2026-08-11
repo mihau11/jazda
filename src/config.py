@@ -14,16 +14,31 @@ REFERENCE_FPS = 60
 # window drag or a stalled frame lets the puck tunnel through everything.
 MAX_FRAME_TIME = 3.0 / REFERENCE_FPS
 
-# --- Interface scaling -----------------------------------------------------
-# The menus were laid out for a window this tall and scale with it, so changing
-# SCREEN_WIDTH/SCREEN_HEIGHT above keeps them proportional. Height drives the
-# scale because the menus are stacks of lines; anything too wide for the window
-# is then shrunk to fit, so nothing overflows or overlaps at any size.
+# --- Scaling ---------------------------------------------------------------
+# Every length below is written for a reference window this tall and scaled to
+# the configured one, so the menus, the rink and the skaters all keep their
+# proportions when SCREEN_WIDTH/SCREEN_HEIGHT change. Height drives the scale
+# because the menus are stacks of lines; anything too wide for the window is
+# then shrunk to fit, so nothing overflows or overlaps at any size.
 DESIGN_HEIGHT = 800
-UI_SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
+SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
+
 MIN_FONT_SIZE = 12
 TEXT_MARGIN = 0.04   # fraction of the width kept clear on each side
 LINE_SPACING = 1.25  # multiple of a line's height between stacked lines
+
+
+def scale_px(value):
+    """Scale a length from the reference window to the configured one."""
+    return value * SCALE
+
+
+def scale_int(value):
+    """Scale a length to whole pixels, never rounding it away to nothing.
+
+    Used for the values the settings menu shows and steps by one.
+    """
+    return max(1, int(value * SCALE + 0.5))
 
 # --- Colors ----------------------------------------------------------------
 WHITE = (255, 255, 255)
@@ -35,21 +50,21 @@ ORANGE = (255, 165, 0)
 
 # --- Field geometry --------------------------------------------------------
 GOAL_HEIGHT = int(SCREEN_HEIGHT * 0.3)
-GOAL_DEPTH = 5
+GOAL_DEPTH = scale_int(5)
 GOAL_Y_START = (SCREEN_HEIGHT - GOAL_HEIGHT) // 2
 GOAL_Y_END = GOAL_Y_START + GOAL_HEIGHT
 USER_GOAL_POS = (0, SCREEN_HEIGHT // 2)
 AI_GOAL_POS = (SCREEN_WIDTH, SCREEN_HEIGHT // 2)
-GOALKEEPER_WIDTH = 25
-GOALKEEPER_INSET = 10
+GOALKEEPER_WIDTH = scale_int(25)
+GOALKEEPER_INSET = scale_int(10)
 
 # --- Tunable defaults (see Settings) --------------------------------------
-PUCK_SPEED = 10
-PUCK_RADIUS = 10
-PLAYER_RADIUS = 20
-PLAYER_SPEED = 8
-AI_SPEED = 6
-GOALKEEPER_HEIGHT = 50
+PUCK_SPEED = scale_int(10)
+PUCK_RADIUS = scale_int(10)
+PLAYER_RADIUS = scale_int(20)
+PLAYER_SPEED = scale_int(8)
+AI_SPEED = scale_int(6)
+GOALKEEPER_HEIGHT = scale_int(50)
 SCORE_LIMIT = 5          # goals needed to win; adjustable in the settings menu
 
 # --- Behaviour -------------------------------------------------------------
@@ -60,16 +75,16 @@ GOALKEEPER_SPEED_FACTOR = 0.7    # relative to the team's skater speed
 GOALKEEPER_STRIKE_FACTOR = 1.2   # goalie clearances are a bit harder
 GOALKEEPER_CLEAR_ANGLE = 30      # degrees toward the nearer side wall
 STRIKE_COOLDOWN = 0.5            # seconds between strikes, per player
-STRIKE_DISTANCE = 30             # reach beyond the player's own radius
+STRIKE_DISTANCE = scale_px(30)   # reach beyond the player's own radius
 STRIKE_SPEED_VARIATION = 0.2     # +/-20% speed variation when striking
 PASS_SPEED_FACTOR = 2.0          # passes travel faster than shots
 PUCK_FRICTION = 0.995            # speed retained per reference frame
 PUCK_RESTITUTION = 0.9           # bounciness off a skater
 PLAYER_PUSH_FACTOR = 0.6         # how much skater momentum transfers
 CONTACT_GRACE = 0.15             # seconds a striker ignores puck collisions
-ARRIVAL_TOLERANCE = 2.0          # distance at which a target counts as reached
+ARRIVAL_TOLERANCE = scale_px(2.0)   # distance at which a target is reached
 PREDICTION_STEPS = 240           # frames a goalie looks ahead
-PUCK_STALL_SPEED = 0.75          # below this the puck counts as stopped
+PUCK_STALL_SPEED = scale_px(0.75)   # below this the puck counts as stopped
 PUCK_STALL_TIMEOUT = 3.0         # seconds of stalling before a new face-off
 FACE_OFF_DELAY_RANGE = (1.0, 3.0)
 FACE_OFF_WINDOW = 0.5            # reaction window once the puck turns red
@@ -93,14 +108,17 @@ ZONES = {
 }
 
 # --- Customizable settings -------------------------------------------------
-# (label, attribute, (minimum, maximum))
+# (label, attribute, (minimum, maximum)). The length-based ranges scale with
+# the window like their defaults do, otherwise the menu would clamp a scaled
+# default straight back to an unscaled bound. Score limit is a count, not a
+# length, so it stays put.
 SETTINGS_SPEC = (
-    ("Puck Speed", 'puck_speed', (5, 20)),
-    ("Puck Radius", 'puck_radius', (5, 20)),
-    ("Player Radius", 'player_radius', (10, 40)),
-    ("Goalkeeper Height", 'goalkeeper_height', (30, 100)),
-    ("User Speed", 'user_speed', (3, 15)),
-    ("AI Speed", 'ai_speed', (2, 12)),
+    ("Puck Speed", 'puck_speed', (scale_int(5), scale_int(20))),
+    ("Puck Radius", 'puck_radius', (scale_int(5), scale_int(20))),
+    ("Player Radius", 'player_radius', (scale_int(10), scale_int(40))),
+    ("Goalkeeper Height", 'goalkeeper_height', (scale_int(30), scale_int(100))),
+    ("User Speed", 'user_speed', (scale_int(3), scale_int(15))),
+    ("AI Speed", 'ai_speed', (scale_int(2), scale_int(12))),
     ("Score Limit", 'score_limit', (1, 20)),
 )
 
