@@ -17,10 +17,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import pygame  # noqa: E402
 
 import config  # noqa: E402
-from classes import AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer  # noqa: E402
+from classes import (  # noqa: E402
+    AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer, home_spot,
+)
 from config import (  # noqa: E402
     FACE_OFF_WINDOW,
     GOAL_DEPTH,
+    GOAL_Y_START,
     PUCK_FRICTION,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
@@ -104,7 +107,7 @@ class PuckTest(unittest.TestCase):
         self.assertAlmostEqual(other.dx, 10.0 * PUCK_FRICTION, places=9)
 
     def test_bounce_clamps_and_reflects_on_every_wall(self):
-        self.puck.x, self.puck.y = 400.0, -30.0
+        self.puck.x, self.puck.y = SCREEN_WIDTH / 2, -30.0
         self.puck.dy = -8.0
         self.puck.bounce()
         self.assertEqual(self.puck.y, self.puck.radius)
@@ -117,7 +120,7 @@ class PuckTest(unittest.TestCase):
         self.assertLess(self.puck.dy, 0)
 
         # Outside the goal mouth the side walls bounce the puck back...
-        self.puck.x, self.puck.y = -20.0, 40.0
+        self.puck.x, self.puck.y = -20.0, GOAL_Y_START / 2
         self.puck.dx = -8.0
         self.puck.bounce()
         self.assertEqual(self.puck.x, self.puck.radius)
@@ -219,8 +222,9 @@ class PuckCollisionTest(unittest.TestCase):
     def test_overlapping_skaters_are_separated(self):
         first = AIPlayer(self.settings, 'ai', 'left_attack')
         second = AIPlayer(self.settings, 'ai', 'right_attack')
-        first.x = first.y = 400.0
-        second.x = second.y = 400.0
+        # Centre ice, so the separation is not swallowed by the field clamp.
+        first.x, first.y = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
+        second.x, second.y = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
 
         resolve_player_overlaps([first, second])
         separation = math.hypot(first.x - second.x, first.y - second.y)
@@ -240,30 +244,34 @@ class AIPlayerTest(unittest.TestCase):
     def test_holds_zone_when_puck_is_elsewhere(self):
         self.puck.x, self.puck.y = SCREEN_WIDTH - 50, SCREEN_HEIGHT - 50
         target = self.player.get_target_position(self.puck, [self.player])
+        self.assertEqual(target, home_spot(self.player.zone, self.player.team))
+
+    def _spot_inside_zone(self):
+        """A point well inside this player's zone, whatever the window size."""
         zone_x, zone_y, zone_w, zone_h = self.player.zone
-        self.assertEqual(target, (zone_x + zone_w / 2, zone_y + zone_h / 2))
+        return zone_x + zone_w * 0.25, zone_y + zone_h * 0.25
 
     def test_chases_puck_inside_its_own_zone(self):
-        self.puck.x, self.puck.y = 100, 100
+        self.puck.x, self.puck.y = self._spot_inside_zone()
         target = self.player.get_target_position(self.puck, [self.player])
         self.assertEqual(target, (self.puck.x, self.puck.y))
 
     def test_defers_to_a_teammate_already_on_the_puck(self):
         mate = AIPlayer(self.settings, 'ai', 'right_attack')
-        self.puck.x, self.puck.y = 100, 100
-        mate.x, mate.y = 100, 100
+        self.puck.x, self.puck.y = self._spot_inside_zone()
+        mate.x, mate.y = self.puck.x, self.puck.y
         target = self.player.get_target_position(self.puck, [self.player, mate])
         self.assertNotEqual(target, (self.puck.x, self.puck.y))
 
     def test_movement_does_not_overshoot_its_target(self):
-        self.puck.x, self.puck.y = 100, 100
+        spot = self._spot_inside_zone()
         # A huge step must land exactly on the target rather than oscillate.
-        self.player.move_toward(100, 100, 10_000)
-        self.assertEqual((self.player.x, self.player.y), (100, 100))
+        self.player.move_toward(*spot, 10_000)
+        self.assertEqual((self.player.x, self.player.y), spot)
 
     def test_shoots_at_goal_when_it_is_the_closest_option(self):
-        self.player.x, self.player.y = 300, SCREEN_HEIGHT / 2
-        self.puck.x, self.puck.y = 305, SCREEN_HEIGHT / 2
+        self.player.x, self.player.y = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
+        self.puck.x, self.puck.y = self.player.x + 5, self.player.y
         self.player.handle_striking(self.puck, config.USER_GOAL_POS, [self.player])
         self.assertLess(self.puck.dx, 0)  # toward the left-hand goal
 
@@ -297,16 +305,22 @@ class GoalkeeperTest(unittest.TestCase):
         self.assertLess(self.puck.dx, 0)
 
     def test_prediction_ignores_a_puck_moving_away(self):
-        self.puck.x, self.puck.y = SCREEN_WIDTH / 2, 200
+        start_y = SCREEN_HEIGHT * 0.25
+        self.puck.x, self.puck.y = SCREEN_WIDTH / 2, start_y
         self.puck.dx, self.puck.dy = 10.0, 5.0
-        self.assertEqual(self.user_goalie.predict_puck_y(self.puck), 200)
+        self.assertEqual(self.user_goalie.predict_puck_y(self.puck), start_y)
 
     def test_prediction_follows_a_puck_coming_in(self):
-        self.puck.x, self.puck.y = SCREEN_WIDTH / 2, 300
-        self.puck.dx, self.puck.dy = -10.0, 2.0
+        start_y = SCREEN_HEIGHT * 0.25
+        self.puck.x, self.puck.y = SCREEN_WIDTH / 2, start_y
+        # Friction caps the total vertical drift at dy / (1 - friction). Hold it
+        # to 40% of the rink so the puck cannot reach a wall and bounce back,
+        # whatever the window size.
+        self.puck.dx = -10.0
+        self.puck.dy = SCREEN_HEIGHT * 0.4 * (1 - PUCK_FRICTION)
         predicted = self.user_goalie.predict_puck_y(self.puck)
-        self.assertGreater(predicted, 300)
-        self.assertLessEqual(predicted, SCREEN_HEIGHT)
+        self.assertGreater(predicted, start_y)
+        self.assertLess(predicted, SCREEN_HEIGHT)
 
     def test_tracking_stays_inside_the_goal_mouth(self):
         self.puck.x, self.puck.y = 100, 0
@@ -399,7 +413,7 @@ class MatchTest(unittest.TestCase):
 
     def test_a_shot_wide_of_the_mouth_is_not_a_goal(self):
         self.match.puck.x = GOAL_DEPTH
-        self.match.puck.y = 20
+        self.match.puck.y = GOAL_Y_START / 2  # above the mouth
         self.assertFalse(self.match._check_goal())
         self.assertEqual((self.match.user_score, self.match.ai_score), (0, 0))
 
@@ -432,9 +446,21 @@ class MatchTest(unittest.TestCase):
 
         self.assertEqual(self.match.state, 'FACE_OFF')
         for player in self.match.skaters:
-            zone_x, zone_y, zone_w, zone_h = player.zone
-            self.assertAlmostEqual(player.x, zone_x + zone_w / 2, places=3)
-            self.assertAlmostEqual(player.y, zone_y + zone_h / 2, places=3)
+            expected_x, expected_y = home_spot(player.zone, player.team)
+            self.assertAlmostEqual(player.x, expected_x, places=3)
+            self.assertAlmostEqual(player.y, expected_y, places=3)
+
+    def test_opposing_players_do_not_start_stacked(self):
+        # The two teams' zones mirror each other, so their centres coincide;
+        # each team's home spot has to be offset to keep them apart.
+        for first in self.match.user_side:
+            for second in self.match.ai_players:
+                self.assertGreater(
+                    math.dist((first.x, first.y), (second.x, second.y)),
+                    first.radius + second.radius,
+                    f"{first.team}/{first.position} overlaps "
+                    f"{second.team}/{second.position}",
+                )
 
     def test_regroup_does_not_leave_a_stale_velocity_spike(self):
         # Regression: skater velocity feeds the puck a shove on contact. If the
@@ -447,10 +473,13 @@ class MatchTest(unittest.TestCase):
                 self.match.update(pressed(pygame.K_d), 1.0)
                 clock.advance(1 / 60)
             drift = max(
-                math.dist((p.x, p.y), (p.zone[0] + p.zone[2] / 2, p.zone[1] + p.zone[3] / 2))
+                math.dist((p.x, p.y), home_spot(p.zone, p.team))
                 for p in self.match.skaters
             )
-            self.assertGreater(drift, 50, "test needs displaced skaters to be meaningful")
+            self.assertGreater(
+                drift, min(SCREEN_WIDTH, SCREEN_HEIGHT) * 0.05,
+                "test needs displaced skaters to be meaningful",
+            )
 
             self.match.puck.x = SCREEN_WIDTH - GOAL_DEPTH
             self.match.puck.y = SCREEN_HEIGHT / 2

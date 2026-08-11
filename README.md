@@ -39,6 +39,18 @@ and quits with `ESC`.
 | `src/main.py` | Menus, the `Match` state machine and the game loop |
 | `tests/` | Headless unit tests for the simulation |
 
+## Window size
+
+Set `SCREEN_WIDTH` / `SCREEN_HEIGHT` at the top of `src/config.py`. The menus
+scale with the window height, any line too wide for the window is shrunk to
+fit, and text blocks are positioned by their centre and stacked by measured
+height — so nothing clips or overlaps at any size or aspect ratio (verified
+from 480×800 through 1200×800).
+
+Skater, puck and goalie sizes stay in absolute pixels, so a much smaller window
+makes for a more crowded rink. Those are all in the settings menu (`S`) if you
+want to scale them down to match.
+
 ## Notes on the simulation
 
 * Speeds and distances are in **pixels per reference frame** (1/60 s). Every

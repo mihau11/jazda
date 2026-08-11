@@ -15,7 +15,9 @@ from config import (
     GOAL_HEIGHT,
     GOAL_Y_END,
     GOAL_Y_START,
+    LINE_SPACING,
     MAX_FRAME_TIME,
+    MIN_FONT_SIZE,
     ORANGE,
     PUCK_STALL_SPEED,
     PUCK_STALL_TIMEOUT,
@@ -24,6 +26,8 @@ from config import (
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     SETTINGS_SPEC,
+    TEXT_MARGIN,
+    UI_SCALE,
     USER_GOAL_POS,
     WHITE,
     Settings,
@@ -48,6 +52,7 @@ CONTROLS = (
 )
 
 _FONT_CACHE = {}
+_FITTED_SIZES = {}
 
 
 def get_font(size):
@@ -57,9 +62,40 @@ def get_font(size):
     return _FONT_CACHE[size]
 
 
+def fitted_font(size, text):
+    """Scale a design font size to the window, shrinking it to fit the width."""
+    key = (size, text)
+    if key not in _FITTED_SIZES:
+        font_size = max(MIN_FONT_SIZE, round(size * UI_SCALE))
+        limit = SCREEN_WIDTH * (1 - 2 * TEXT_MARGIN)
+        while font_size > MIN_FONT_SIZE and get_font(font_size).size(text)[0] > limit:
+            font_size -= 1
+        _FITTED_SIZES[key] = font_size
+    return get_font(_FITTED_SIZES[key])
+
+
 def draw_centered(screen, size, text, y, color=ORANGE):
-    surface = get_font(size).render(text, True, color)
-    screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, y))
+    """Draw text centred horizontally at y. Returns the height it occupied."""
+    surface = fitted_font(size, text).render(text, True, color)
+    screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, int(y)))
+    return surface.get_height()
+
+
+def draw_block(screen, rows, center, gap=LINE_SPACING):
+    """Draw rows of (size, text, color) as one vertically centred block.
+
+    Blocks are positioned by their centre, given as a fraction of the window
+    height, and stacked by measured text height. A window that is taller than
+    the reference shape then gains margins instead of gaps in odd places.
+    """
+    surfaces = [fitted_font(size, text).render(text, True, color)
+                for size, text, color in rows]
+    total = sum(surface.get_height() for surface in surfaces) * gap
+    y = SCREEN_HEIGHT * center - total / 2
+    for surface in surfaces:
+        screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, int(y)))
+        y += surface.get_height() * gap
+    return y
 
 
 def build_teams(settings, formation):
@@ -237,7 +273,8 @@ class Match:
     def draw(self, screen):
         screen.fill(WHITE)
         pygame.draw.line(
-            screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT), 5
+            screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT),
+            max(1, round(5 * UI_SCALE)),
         )
         pygame.draw.rect(screen, RED, (0, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT))
         pygame.draw.rect(
@@ -251,10 +288,13 @@ class Match:
         for player in self.skaters:
             player.draw(screen)
 
-        draw_centered(screen, 74, f"{self.user_score} - {self.ai_score}", 10, BLACK)
+        y = SCREEN_HEIGHT * 0.01
+        y += draw_centered(
+            screen, 74, f"{self.user_score} - {self.ai_score}", y, BLACK
+        ) * LINE_SPACING
         if self.state == 'FACE_OFF':
             hint = "NOW!" if self.face_off.armed else "Press SPACE when the puck turns red"
-            draw_centered(screen, 32, hint, 90, BLACK)
+            draw_centered(screen, 32, hint, y, BLACK)
 
 
 def show_menu(screen, settings):
@@ -279,15 +319,15 @@ def show_menu(screen, settings):
                     return 'QUIT'
 
         screen.fill(DARK_GRAY)
-        draw_centered(screen, 200, str(selected), SCREEN_HEIGHT // 4)
-        draw_centered(screen, 35, FORMATIONS[selected], SCREEN_HEIGHT * 2 // 3)
-        for index, line in enumerate(CONTROLS):
-            draw_centered(screen, 28, line, SCREEN_HEIGHT * 2 // 3 + 60 + index * 34, WHITE)
-        draw_centered(
-            screen, 35,
-            "LEFT/RIGHT choose - ENTER start - S settings - ESC quit",
-            SCREEN_HEIGHT - 90, WHITE,
-        )
+        draw_block(screen, [
+            (200, str(selected), ORANGE),
+            (40, FORMATIONS[selected], ORANGE),
+        ], center=0.30)
+        draw_block(screen, [(30, line, WHITE) for line in CONTROLS], center=0.63)
+        draw_block(screen, [
+            (35, "LEFT/RIGHT choose - ENTER start", WHITE),
+            (35, "S settings - ESC quit", WHITE),
+        ], center=0.88)
         pygame.display.flip()
 
 
@@ -312,17 +352,16 @@ def show_settings_menu(screen, settings):
                 settings.adjust(SETTINGS_SPEC[selected][1], 1)
 
         screen.fill(DARK_GRAY)
-        draw_centered(screen, 60, "SETTINGS", 100)
-        for index, (label, attribute, _) in enumerate(SETTINGS_SPEC):
-            color = ORANGE if index == selected else WHITE
-            draw_centered(
-                screen, 40, f"{label}: {getattr(settings, attribute)}",
-                220 + index * 60, color,
-            )
-        draw_centered(
-            screen, 40, "UP/DOWN select - LEFT/RIGHT adjust - ESC return",
-            SCREEN_HEIGHT - 100, WHITE,
-        )
+        draw_block(screen, [(60, "SETTINGS", ORANGE)], center=0.10)
+        draw_block(screen, [
+            (40, f"{label}: {getattr(settings, attribute)}",
+             ORANGE if index == selected else WHITE)
+            for index, (label, attribute, _) in enumerate(SETTINGS_SPEC)
+        ], center=0.50, gap=1.6)
+        draw_block(screen, [
+            (40, "UP/DOWN select - LEFT/RIGHT adjust", WHITE),
+            (40, "ESC return", WHITE),
+        ], center=0.90)
         pygame.display.flip()
 
 
@@ -334,20 +373,19 @@ def draw_overlay(screen, alpha):
 
 def draw_pause_overlay(screen):
     draw_overlay(screen, 190)
-    draw_centered(screen, 100, "PAUSED", SCREEN_HEIGHT // 5)
-    for index, line in enumerate(CONTROLS):
-        draw_centered(screen, 40, line, SCREEN_HEIGHT // 5 + 130 + index * 45, WHITE)
-    draw_centered(screen, 40, "P resume - S settings - M menu", SCREEN_HEIGHT - 120)
+    draw_block(screen, [(100, "PAUSED", ORANGE)], center=0.20)
+    draw_block(screen, [(40, line, WHITE) for line in CONTROLS], center=0.50, gap=1.5)
+    draw_block(screen, [(40, "P resume - S settings - M menu", ORANGE)], center=0.82)
 
 
 def draw_game_over_overlay(screen, match):
     draw_overlay(screen, 215)
     winner = "YOU WIN" if match.user_score > match.ai_score else "AI WINS"
-    draw_centered(screen, 110, winner, SCREEN_HEIGHT // 3)
-    draw_centered(
-        screen, 45, f"Final score {match.user_score} - {match.ai_score}", SCREEN_HEIGHT // 2
-    )
-    draw_centered(screen, 45, "ENTER for the menu - ESC to quit", SCREEN_HEIGHT * 2 // 3)
+    draw_block(screen, [
+        (110, winner, ORANGE),
+        (45, f"Final score {match.user_score} - {match.ai_score}", ORANGE),
+    ], center=0.42, gap=1.4)
+    draw_block(screen, [(45, "ENTER for the menu - ESC to quit", ORANGE)], center=0.75)
 
 
 def game_loop(screen, settings, formation):

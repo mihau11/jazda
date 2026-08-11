@@ -7,12 +7,23 @@ in the settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 1200
-SCREEN_HEIGHT = 800
+SCREEN_WIDTH = 400
+SCREEN_HEIGHT = 200
 REFERENCE_FPS = 60
 # Never advance the simulation by more than this in one step, otherwise a
 # window drag or a stalled frame lets the puck tunnel through everything.
 MAX_FRAME_TIME = 3.0 / REFERENCE_FPS
+
+# --- Interface scaling -----------------------------------------------------
+# The menus were laid out for a window this tall and scale with it, so changing
+# SCREEN_WIDTH/SCREEN_HEIGHT above keeps them proportional. Height drives the
+# scale because the menus are stacks of lines; anything too wide for the window
+# is then shrunk to fit, so nothing overflows or overlaps at any size.
+DESIGN_HEIGHT = 800
+UI_SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
+MIN_FONT_SIZE = 12
+TEXT_MARGIN = 0.04   # fraction of the width kept clear on each side
+LINE_SPACING = 1.25  # multiple of a line's height between stacked lines
 
 # --- Colors ----------------------------------------------------------------
 WHITE = (255, 255, 255)
@@ -44,6 +55,7 @@ SCORE_LIMIT = 5          # goals needed to win; adjustable in the settings menu
 # --- Behaviour -------------------------------------------------------------
 PLAYER_BOOST_MULTIPLIER = 2.0
 RETURN_SPEED_FACTOR = 0.4        # speed used when skating back to a zone
+HOME_OFFSET = 0.12               # home spot offset in the zone, toward own goal
 GOALKEEPER_SPEED_FACTOR = 0.7    # relative to the team's skater speed
 GOALKEEPER_STRIKE_FACTOR = 1.2   # goalie clearances are a bit harder
 GOALKEEPER_CLEAR_ANGLE = 30      # degrees toward the nearer side wall

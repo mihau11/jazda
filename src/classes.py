@@ -25,6 +25,7 @@ from config import (
     GOALKEEPER_WIDTH,
     GOAL_Y_END,
     GOAL_Y_START,
+    HOME_OFFSET,
     PASS_SPEED_FACTOR,
     PLAYER_BOOST_MULTIPLIER,
     PLAYER_PUSH_FACTOR,
@@ -42,9 +43,18 @@ from config import (
 )
 
 
-def zone_center(zone):
+def home_spot(zone, team):
+    """The spot a player holds inside its zone.
+
+    The two teams' zones mirror each other, so their centres coincide. Each
+    team's home spot is offset toward its own goal, otherwise opponents would
+    line up on the exact same pixel at every face-off.
+    """
     zone_x, zone_y, zone_w, zone_h = zone
-    return zone_x + zone_w / 2, zone_y + zone_h / 2
+    shift = zone_w * HOME_OFFSET
+    center_x = zone_x + zone_w / 2
+    return (center_x - shift if team == 'user' else center_x + shift,
+            zone_y + zone_h / 2)
 
 
 def distance(ax, ay, bx, by):
@@ -130,8 +140,9 @@ class Puck:
 class Player:
     zone = None  # subclasses that play a position override this
 
-    def __init__(self, settings, x, y, color):
+    def __init__(self, settings, team, x, y, color):
         self.settings = settings
+        self.team = team
         self.x = x
         self.y = y
         self.color = color
@@ -209,10 +220,10 @@ class Player:
         return False
 
     def return_to_zone(self, scale):
-        """Skate back to the middle of the assigned zone between face-offs."""
+        """Skate back to the home spot in the assigned zone between face-offs."""
         if not self.zone:
             return True
-        target_x, target_y = zone_center(self.zone)
+        target_x, target_y = home_spot(self.zone, self.team)
         return self.move_toward(target_x, target_y, self.speed * RETURN_SPEED_FACTOR * scale)
 
     def collide_with_puck(self, puck):
@@ -260,7 +271,7 @@ class UserPlayer(Player):
     """The human-controlled skater."""
 
     def __init__(self, settings, zone):
-        super().__init__(settings, *zone_center(zone), BLUE)
+        super().__init__(settings, 'user', *home_spot(zone, 'user'), BLUE)
         self.zone = zone
         self.position = 'left_attack'
 
@@ -318,10 +329,10 @@ class AIPlayer(Player):
     """A zone-playing computer skater."""
 
     def __init__(self, settings, team, position):
-        self.team = team
         self.position = position
         self.zone = ZONES[team][position]
-        super().__init__(settings, *zone_center(self.zone), BLUE if team == 'user' else RED)
+        super().__init__(settings, team, *home_spot(self.zone, team),
+                         BLUE if team == 'user' else RED)
 
     @property
     def speed(self):
@@ -346,7 +357,7 @@ class AIPlayer(Player):
             zone_x < puck.x < zone_x + zone_w and zone_y < puck.y < zone_y + zone_h
         )
         if teammate_on_puck or not puck_in_zone:
-            return zone_center(self.zone)
+            return home_spot(self.zone, self.team)
         return puck.x, puck.y
 
     def handle_striking(self, puck, target_goal, teammates):
@@ -379,12 +390,12 @@ class Goalkeeper(Player):
     """A goalie that tracks the puck's predicted arrival and clears it away."""
 
     def __init__(self, settings, team):
-        self.team = team
         if team == 'user':
             x = GOALKEEPER_INSET
         else:
             x = SCREEN_WIDTH - GOALKEEPER_WIDTH - GOALKEEPER_INSET
-        super().__init__(settings, x, SCREEN_HEIGHT // 2 - settings.goalkeeper_height // 2,
+        super().__init__(settings, team, x,
+                         SCREEN_HEIGHT // 2 - settings.goalkeeper_height // 2,
                          BLUE if team == 'user' else RED)
         self.width = GOALKEEPER_WIDTH
         self.rect = pygame.Rect(int(self.x), int(self.y), self.width, self.height)
