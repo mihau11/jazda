@@ -1,343 +1,418 @@
-import pygame
-from config import *
-from classes import Puck, UserPlayer, AIPlayer, Goalkeeper
+"""Hockey Pong: entry point, menus and the main game loop."""
+
 import math
-import random
+import sys
 import time
 
-def show_menu(screen):
-    big_font = pygame.font.Font(None, 200)
-    small_font = pygame.font.Font(None, 35)
-    
-    descriptions = {
-        1: "Goalkeepers and User Player",
-        2: "User vs 1 AI Player",
-        3: "User + 1 AI vs 2 AI Players",
-        4: "User + 2 AI vs 3 AI Players"
-    }
+import pygame
 
-    selected_option = 1
-    running = True
-    while running:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                pygame.quit()
-                exit()
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_LEFT:
-                    selected_option = max(1, selected_option - 1)
-                elif event.key == pygame.K_RIGHT:
-                    selected_option = min(4, selected_option + 1)
-                elif event.key == pygame.K_RETURN:
-                    return selected_option
+from classes import AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer
+from config import (
+    AI_GOAL_POS,
+    BLACK,
+    DARK_GRAY,
+    GOAL_DEPTH,
+    GOAL_HEIGHT,
+    GOAL_Y_END,
+    GOAL_Y_START,
+    MAX_FRAME_TIME,
+    ORANGE,
+    PUCK_STALL_SPEED,
+    PUCK_STALL_TIMEOUT,
+    RED,
+    REFERENCE_FPS,
+    SCREEN_HEIGHT,
+    SCREEN_WIDTH,
+    SETTINGS_SPEC,
+    USER_GOAL_POS,
+    WHITE,
+    Settings,
+    ZONES,
+)
 
-        screen.fill(DARK_GRAY)
-        
-        # Display big digit
-        digit_text = big_font.render(str(selected_option), True, ORANGE)
-        screen.blit(digit_text, (SCREEN_WIDTH // 2 - digit_text.get_width() // 2, SCREEN_HEIGHT // 3))
+# Formation N fields the user plus (N - 2) AI team-mates against (N - 1) AI
+# skaters; formation 1 is goalies only.
+FORMATIONS = {
+    1: "Goalkeepers and User Player",
+    2: "User vs 1 AI Player",
+    3: "User + 1 AI vs 2 AI Players",
+    4: "User + 2 AI vs 3 AI Players",
+}
+USER_AI_POSITIONS = ('left_defense', 'right_attack', 'right_defense')
+AI_POSITIONS = ('left_attack', 'right_defense', 'right_attack', 'left_defense')
 
-        # Display description
-        desc_text = small_font.render(descriptions[selected_option], True, ORANGE)
-        screen.blit(desc_text, (SCREEN_WIDTH // 2 - desc_text.get_width() // 2, SCREEN_HEIGHT * 2/3))
-        
-        pygame.display.flip()
+CONTROLS = (
+    "Move: W A S D          Boost: hold SPACE",
+    "Shoot: I J K L , . U O M      (K aims at the goal)",
+    "Face-off: SPACE when the puck turns red",
+)
 
-def show_settings_menu(screen, game_settings):
-    font = pygame.font.Font(None, 60)
-    small_font = pygame.font.Font(None, 40)
-    
-    settings_options = [
-        ("Puck Speed", "puck_speed", PUCK_SPEED_RANGE),
-        ("Puck Radius", "puck_radius", PUCK_RADIUS_RANGE),
-        ("Player Radius", "player_radius", PLAYER_RADIUS_RANGE),
-        ("Goalkeeper Height", "goalkeeper_height", GOALKEEPER_HEIGHT_RANGE),
-        ("User Speed", "user_speed", USER_SPEED_RANGE),
-        ("AI Speed", "ai_speed", AI_SPEED_RANGE)
+_FONT_CACHE = {}
+
+
+def get_font(size):
+    """Fonts are cached; building them per frame is needless work."""
+    if size not in _FONT_CACHE:
+        _FONT_CACHE[size] = pygame.font.Font(None, size)
+    return _FONT_CACHE[size]
+
+
+def draw_centered(screen, size, text, y, color=ORANGE):
+    surface = get_font(size).render(text, True, color)
+    screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, y))
+
+
+def build_teams(settings, formation):
+    """Create the user skater plus both AI line-ups for a formation."""
+    user_player = UserPlayer(settings, ZONES['user']['left_attack'])
+    user_mates = [
+        AIPlayer(settings, 'user', position)
+        for position in USER_AI_POSITIONS[:max(0, formation - 2)]
     ]
-    
-    selected_option = 0
-    running = True
-    while running:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                return False
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    return True
-                elif event.key == pygame.K_UP:
-                    selected_option = (selected_option - 1) % len(settings_options)
-                elif event.key == pygame.K_DOWN:
-                    selected_option = (selected_option + 1) % len(settings_options)
-                elif event.key == pygame.K_LEFT:
-                    setting_name = settings_options[selected_option][1]
-                    min_val, max_val = settings_options[selected_option][2]
-                    game_settings[setting_name] = max(min_val, game_settings[setting_name] - 1)
-                elif event.key == pygame.K_RIGHT:
-                    setting_name = settings_options[selected_option][1]
-                    min_val, max_val = settings_options[selected_option][2]
-                    game_settings[setting_name] = min(max_val, game_settings[setting_name] + 1)
-
-        screen.fill(DARK_GRAY)
-        
-        title_text = font.render("SETTINGS", True, ORANGE)
-        screen.blit(title_text, (SCREEN_WIDTH // 2 - title_text.get_width() // 2, 100))
-        
-        for i, (display_name, setting_name, _) in enumerate(settings_options):
-            color = ORANGE if i == selected_option else WHITE
-            value = game_settings[setting_name]
-            text = small_font.render(f"{display_name}: {value}", True, color)
-            y_pos = 250 + i * 60
-            screen.blit(text, (SCREEN_WIDTH // 2 - text.get_width() // 2, y_pos))
-        
-        instructions = small_font.render("Use arrows to navigate and adjust. ESC to return.", True, WHITE)
-        screen.blit(instructions, (SCREEN_WIDTH // 2 - instructions.get_width() // 2, SCREEN_HEIGHT - 100))
-        
-        pygame.display.flip()
-
-def show_pause_screen(screen, game_settings):
-    font = pygame.font.Font(None, 100)
-    small_font = pygame.font.Font(None, 50)
-    
-    pause_text = font.render("PAUSED", True, ORANGE)
-    menu_text = small_font.render("Press M to return to Menu", True, ORANGE)
-    settings_text = small_font.render("Press S for Settings", True, ORANGE)
-    
-    # Create a semi-transparent overlay
-    overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-    overlay.fill((64, 64, 64, 150)) # Dark gray with alpha
-    screen.blit(overlay, (0, 0))
-
-    screen.blit(pause_text, (SCREEN_WIDTH // 2 - pause_text.get_width() // 2, SCREEN_HEIGHT // 3))
-    screen.blit(menu_text, (SCREEN_WIDTH // 2 - menu_text.get_width() // 2, SCREEN_HEIGHT * 2/3))
-    screen.blit(settings_text, (SCREEN_WIDTH // 2 - settings_text.get_width() // 2, SCREEN_HEIGHT * 2/3 + 60))
-
-def game_loop(screen):
-    clock = pygame.time.Clock()
-
-    # Game state management
-    game_state = 'PLAYING' # Can be PLAYING, GOAL_SCORED, FACE_OFF
-    face_off_timer = 0
-    face_off_puck_red_time = 0
-    face_off_winner = None
-
-    # Initialize game settings
-    game_settings = {
-        'puck_speed': PUCK_SPEED,
-        'puck_radius': PUCK_RADIUS,
-        'player_radius': PLAYER_RADIUS,
-        'goalkeeper_height': GOALKEEPER_HEIGHT,
-        'user_speed': PLAYER_SPEED,
-        'ai_speed': PLAYER_SPEED * 0.8
-    }
-
-    puck = Puck(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2)
-    
-    # Player and AI setup for 4 vs 3+player
-    user_player = UserPlayer(SCREEN_WIDTH // 4, SCREEN_HEIGHT // 2)
-    user_player.position = 'left_attack' # Treat user as left attacker
-    user_player.zone = ZONES['user'][user_player.position]
-    
-    user_team = [
-        AIPlayer(0, 0, team='user', position='right_attack'),
-        AIPlayer(0, 0, team='user', position='left_defense'),
-        AIPlayer(0, 0, team='user', position='right_defense')
-    ]
-    
     ai_players = [
-        AIPlayer(0, 0, team='ai', position='left_attack'),
-        AIPlayer(0, 0, team='ai', position='right_attack'),
-        AIPlayer(0, 0, team='ai', position='left_defense'),
-        AIPlayer(0, 0, team='ai', position='right_defense')
+        AIPlayer(settings, 'ai', position)
+        for position in AI_POSITIONS[:max(0, formation - 1)]
     ]
-    all_field_players = [user_player] + user_team + ai_players
+    return user_player, user_mates, ai_players
 
-    # Set initial positions based on zones
-    for player in user_team + ai_players:
-        zone_x, zone_y, zone_w, zone_h = player.zone
-        player.x = zone_x + zone_w / 2
-        player.y = zone_y + zone_h / 2
 
-    user_goalie = Goalkeeper(10, SCREEN_HEIGHT // 2 - GOALKEEPER_HEIGHT // 2, is_user_goalie=True)
-    ai_goalie = Goalkeeper(SCREEN_WIDTH - GOALKEEPER_WIDTH - 10, SCREEN_HEIGHT // 2 - GOALKEEPER_HEIGHT // 2)
-    
-    score_left = 0
-    score_right = 0
-    font = pygame.font.Font(None, 74)
+def resolve_player_overlaps(players):
+    """Separate overlapping skaters so nobody stacks up on a team-mate."""
+    for index, first in enumerate(players):
+        for second in players[index + 1:]:
+            dx = first.x - second.x
+            dy = first.y - second.y
+            dist = math.hypot(dx, dy)
+            min_dist = first.radius + second.radius
+            if dist >= min_dist:
+                continue
 
-    paused = False
-    running = True
-    while running:
+            # Identical positions have no normal; any axis will do.
+            nx, ny = (1.0, 0.0) if dist == 0 else (dx / dist, dy / dist)
+            shift = (min_dist - dist) / 2
+            first.x += nx * shift
+            first.y += ny * shift
+            second.x -= nx * shift
+            second.y -= ny * shift
+            first.clamp_to_field()
+            second.clamp_to_field()
+
+
+class Match:
+    """One game: rosters, score, puck and the state machine driving them.
+
+    States: PLAYING -> REGROUP -> FACE_OFF -> PLAYING, ending in GAME_OVER
+    once a team reaches the score limit.
+    """
+
+    def __init__(self, settings, formation):
+        self.settings = settings
+        self.puck = Puck(settings)
+        self.user_player, self.user_mates, self.ai_players = build_teams(settings, formation)
+        self.user_side = [self.user_player] + self.user_mates
+        self.skaters = self.user_side + self.ai_players
+        self.goalies = [Goalkeeper(settings, 'user'), Goalkeeper(settings, 'ai')]
+        self.face_off = FaceOff()
+        self.state = 'PLAYING'
+        self.user_score = 0
+        self.ai_score = 0
+        self._stalled_since = None
+
+    @property
+    def finished(self):
+        return self.state == 'GAME_OVER'
+
+    def press_face_off(self):
+        if self.state == 'FACE_OFF':
+            self.face_off.press()
+
+    def restart_face_off(self):
+        """Re-arm the contest, e.g. after a pause ate the reaction window."""
+        if self.state == 'FACE_OFF':
+            self.face_off.start()
+
+    def update(self, keys, scale):
+        step = {
+            'REGROUP': self._update_regroup,
+            'FACE_OFF': self._update_face_off,
+            'PLAYING': self._update_play,
+        }.get(self.state)
+        if step is not None:
+            step(keys, scale)
+
+    def _restart_play(self):
+        """Send everyone back to their zones ahead of a new face-off."""
+        self._stalled_since = None
+        self.state = 'REGROUP'
+
+    def _sync_velocities(self, scale):
+        """Refresh skater velocities.
+
+        Run in every state: if a skater's last known position were left over
+        from before a regroup, the first playing frame would read that jump as
+        an enormous velocity and fire the puck across the rink.
+        """
+        for player in self.skaters:
+            player.sync_velocity(scale)
+
+    def _update_regroup(self, keys, scale):
+        # `all()` would short-circuit and freeze the players behind the first
+        # one still skating, so evaluate every player every frame.
+        home = [player.return_to_zone(scale) for player in self.skaters]
+        for goalie in self.goalies:
+            goalie.return_to_zone(scale)
+        self._sync_velocities(scale)
+        if all(home):
+            self.puck.reset()
+            self.face_off.start()
+            self.state = 'FACE_OFF'
+
+    def _update_face_off(self, keys, scale):
+        self.puck.color = RED if self.face_off.armed else BLACK
+        self._sync_velocities(scale)
+        winner = self.face_off.update()
+        if not winner:
+            return
+        if winner == 'user':
+            target = self.user_player
+        else:
+            target = self.ai_players[0] if self.ai_players else self.goalies[1]
+        self.puck.color = BLACK
+        self.puck.aim_at(target.x, target.y)
+        self._stalled_since = None
+        self.state = 'PLAYING'
+
+    def _update_play(self, keys, scale):
+        self.user_player.handle_input(keys, self.puck, AI_GOAL_POS, scale)
+        for player in self.ai_players:
+            player.update(self.puck, USER_GOAL_POS, self.ai_players, scale)
+        for player in self.user_mates:
+            player.update(self.puck, AI_GOAL_POS, self.user_side, scale)
+
+        self.puck.move(scale)
+        self.puck.bounce()
+
+        # Skating speed is read before overlap corrections, so only real
+        # movement gets transferred to the puck on contact.
+        self._sync_velocities(scale)
+        resolve_player_overlaps(self.skaters)
+        for player in self.skaters:
+            player.mark_position()
+            player.collide_with_puck(self.puck)
+
+        for goalie in self.goalies:
+            goalie.update(self.puck, scale)
+            goalie.check_block(self.puck)
+
+        if self._check_goal():
+            return
+        self._check_stall()
+
+    def _check_goal(self):
+        puck = self.puck
+        in_mouth = GOAL_Y_START < puck.y < GOAL_Y_END
+        if in_mouth and puck.x - puck.radius <= GOAL_DEPTH:
+            self.ai_score += 1
+        elif in_mouth and puck.x + puck.radius >= SCREEN_WIDTH - GOAL_DEPTH:
+            self.user_score += 1
+        else:
+            return False
+
+        if max(self.user_score, self.ai_score) >= self.settings.score_limit:
+            self._stalled_since = None
+            self.state = 'GAME_OVER'
+        else:
+            self._restart_play()
+        return True
+
+    def _check_stall(self):
+        """A puck killed off by friction would deadlock the match forever."""
+        if self.puck.speed_magnitude() >= PUCK_STALL_SPEED:
+            self._stalled_since = None
+        elif self._stalled_since is None:
+            self._stalled_since = time.time()
+        elif time.time() - self._stalled_since > PUCK_STALL_TIMEOUT:
+            self._restart_play()
+
+    def draw(self, screen):
+        screen.fill(WHITE)
+        pygame.draw.line(
+            screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT), 5
+        )
+        pygame.draw.rect(screen, RED, (0, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT))
+        pygame.draw.rect(
+            screen, RED,
+            (SCREEN_WIDTH - GOAL_DEPTH, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT),
+        )
+
+        self.puck.draw(screen)
+        for goalie in self.goalies:
+            goalie.draw(screen)
+        for player in self.skaters:
+            player.draw(screen)
+
+        draw_centered(screen, 74, f"{self.user_score} - {self.ai_score}", 10, BLACK)
+        if self.state == 'FACE_OFF':
+            hint = "NOW!" if self.face_off.armed else "Press SPACE when the puck turns red"
+            draw_centered(screen, 32, hint, 90, BLACK)
+
+
+def show_menu(screen, settings):
+    """Formation picker. Returns a formation number or 'QUIT'."""
+    selected = max(FORMATIONS)
+    while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return 'QUIT'
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_p:
-                    paused = not paused
-                if event.key == pygame.K_m and paused:
-                    return 'MENU'
-                if event.key == pygame.K_s and paused:
-                    if not show_settings_menu(screen, game_settings):
-                        return 'QUIT'
-                    # Update game objects with new settings
-                    puck.speed = game_settings['puck_speed']
-                    puck.radius = game_settings['puck_radius']
-                    user_player.radius = game_settings['player_radius']
-                    user_player.speed = game_settings['user_speed']
-                    user_goalie.height = game_settings['goalkeeper_height']
-                    user_goalie.rect.height = game_settings['goalkeeper_height']
-                    ai_goalie.height = game_settings['goalkeeper_height']
-                    ai_goalie.rect.height = game_settings['goalkeeper_height']
-                    for player in ai_players + user_team:
-                        player.radius = game_settings['player_radius']
-                        player.speed = game_settings['ai_speed']
-                
-                # Face-off input
-                if game_state == 'FACE_OFF' and event.key == pygame.K_SPACE:
-                    reaction_time = time.time() - face_off_puck_red_time
-                    if 0 < reaction_time <= 0.5:
-                        face_off_winner = 'user'
-                    else:
-                        face_off_winner = 'ai'
-                    game_state = 'PLAYING'
+            if event.type != pygame.KEYDOWN:
+                continue
+            if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                return 'QUIT'
+            if event.key == pygame.K_LEFT:
+                selected = max(min(FORMATIONS), selected - 1)
+            elif event.key == pygame.K_RIGHT:
+                selected = min(max(FORMATIONS), selected + 1)
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                return selected
+            elif event.key == pygame.K_s:
+                if not show_settings_menu(screen, settings):
+                    return 'QUIT'
 
-
-        if paused:
-            show_pause_screen(screen, game_settings)
-        elif game_state == 'GOAL_SCORED':
-            all_in_position = True
-            for player in all_field_players:
-                if not player.return_to_zone():
-                    all_in_position = False
-            
-            if all_in_position:
-                game_state = 'FACE_OFF'
-                puck.reset()
-                face_off_timer = time.time() + random.uniform(1, 3)
-                face_off_winner = None
-
-        elif game_state == 'FACE_OFF':
-            puck.color = BLACK
-            if time.time() > face_off_timer:
-                puck.color = RED
-                if face_off_puck_red_time == 0:
-                    face_off_puck_red_time = time.time()
-                
-                # Timeout condition
-                if time.time() > face_off_puck_red_time + 0.5 and face_off_winner is None:
-                    face_off_winner = 'ai'
-                    game_state = 'PLAYING'
-
-            if face_off_winner:
-                if face_off_winner == 'user':
-                    target = user_player
-                else:
-                    target = random.choice(ai_players)
-                
-                angle = math.atan2(target.y - puck.y, target.x - puck.x)
-                puck.dx = PUCK_SPEED * math.cos(angle)
-                puck.dy = PUCK_SPEED * math.sin(angle)
-                game_state = 'PLAYING'
-                face_off_puck_red_time = 0
-
-        elif game_state == 'PLAYING':
-            keys = pygame.key.get_pressed()
-            opponent_goal_pos = (SCREEN_WIDTH, SCREEN_HEIGHT // 2)
-            user_goal_pos = (0, SCREEN_HEIGHT // 2)
-            user_player.handle_input(keys, puck, opponent_goal_pos)
-            user_player.update()
-
-            puck.move()
-            puck.bounce()
-
-            user_goalie.update(puck)
-            ai_goalie.update(puck)
-            user_goalie.check_block(puck)
-            ai_goalie.check_block(puck)
-
-            all_user_players = [user_player] + user_team
-            for player in ai_players:
-                player.update(puck, user_goal_pos, ai_players)
-            for player in user_team:
-                player.update(puck, opponent_goal_pos, all_user_players)
-
-            # --- Player Collision Resolution ---
-            all_players = [user_player] + user_team + ai_players
-            for i, player1 in enumerate(all_players):
-                for player2 in all_players[i+1:]:
-                    dx = player1.x - player2.x
-                    dy = player1.y - player2.y
-                    distance = math.sqrt(dx**2 + dy**2)
-                    min_dist = player1.radius + player2.radius
-
-                    if distance < min_dist:
-                        # Collision detected, calculate overlap
-                        overlap = min_dist - distance
-                        
-                        # Avoid division by zero if players are at the exact same position
-                        if distance == 0:
-                            angle = random.uniform(0, 2 * math.pi)
-                        else:
-                            angle = math.atan2(dy, dx)
-                        
-                        # Move players apart
-                        move_x = math.cos(angle) * overlap / 2
-                        move_y = math.sin(angle) * overlap / 2
-                        
-                        player1.x += move_x
-                        player1.y += move_y
-                        player2.x -= move_x
-                        player2.y -= move_y
-
-            # Goal scoring
-            goal_y_start = (SCREEN_HEIGHT - GOAL_HEIGHT) // 2
-            goal_y_end = goal_y_start + GOAL_HEIGHT
-            if puck.x - puck.radius <= 5 and goal_y_start < puck.y < goal_y_end:
-                score_right += 1
-                game_state = 'GOAL_SCORED'
-            elif puck.x + puck.radius >= SCREEN_WIDTH - 5 and goal_y_start < puck.y < goal_y_end:
-                score_left += 1
-                game_state = 'GOAL_SCORED'
-
-        # --- Drawing everything ---
-        screen.fill(WHITE)
-        
-        # Draw center line
-        pygame.draw.line(screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT), 5)
-        
-        # Draw goals
-        goal_y = (SCREEN_HEIGHT - GOAL_HEIGHT) // 2
-        pygame.draw.rect(screen, RED, (0, goal_y, 5, GOAL_HEIGHT))
-        pygame.draw.rect(screen, RED, (SCREEN_WIDTH - 5, goal_y, 5, GOAL_HEIGHT))
-
-        puck.draw(screen)
-        user_player.draw(screen)
-        user_goalie.draw(screen)
-        ai_goalie.draw(screen)
-        for player in ai_players:
-            player.draw(screen)
-        for player in user_team:
-            player.draw(screen)
-
-        # Display score
-        score_text = f"{score_left} - {score_right}"
-        text = font.render(score_text, True, BLACK)
-        screen.blit(text, (SCREEN_WIDTH // 2 - text.get_width() // 2, 10))
-
+        screen.fill(DARK_GRAY)
+        draw_centered(screen, 200, str(selected), SCREEN_HEIGHT // 4)
+        draw_centered(screen, 35, FORMATIONS[selected], SCREEN_HEIGHT * 2 // 3)
+        for index, line in enumerate(CONTROLS):
+            draw_centered(screen, 28, line, SCREEN_HEIGHT * 2 // 3 + 60 + index * 34, WHITE)
+        draw_centered(
+            screen, 35,
+            "LEFT/RIGHT choose - ENTER start - S settings - ESC quit",
+            SCREEN_HEIGHT - 90, WHITE,
+        )
         pygame.display.flip()
-        clock.tick(60)
+
+
+def show_settings_menu(screen, settings):
+    """Edit settings in place. Returns False if the window was closed."""
+    selected = 0
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return False
+            if event.type != pygame.KEYDOWN:
+                continue
+            if event.key in (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER):
+                return True
+            if event.key == pygame.K_UP:
+                selected = (selected - 1) % len(SETTINGS_SPEC)
+            elif event.key == pygame.K_DOWN:
+                selected = (selected + 1) % len(SETTINGS_SPEC)
+            elif event.key == pygame.K_LEFT:
+                settings.adjust(SETTINGS_SPEC[selected][1], -1)
+            elif event.key == pygame.K_RIGHT:
+                settings.adjust(SETTINGS_SPEC[selected][1], 1)
+
+        screen.fill(DARK_GRAY)
+        draw_centered(screen, 60, "SETTINGS", 100)
+        for index, (label, attribute, _) in enumerate(SETTINGS_SPEC):
+            color = ORANGE if index == selected else WHITE
+            draw_centered(
+                screen, 40, f"{label}: {getattr(settings, attribute)}",
+                220 + index * 60, color,
+            )
+        draw_centered(
+            screen, 40, "UP/DOWN select - LEFT/RIGHT adjust - ESC return",
+            SCREEN_HEIGHT - 100, WHITE,
+        )
+        pygame.display.flip()
+
+
+def draw_overlay(screen, alpha):
+    overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    overlay.fill((*DARK_GRAY, alpha))
+    screen.blit(overlay, (0, 0))
+
+
+def draw_pause_overlay(screen):
+    draw_overlay(screen, 190)
+    draw_centered(screen, 100, "PAUSED", SCREEN_HEIGHT // 5)
+    for index, line in enumerate(CONTROLS):
+        draw_centered(screen, 40, line, SCREEN_HEIGHT // 5 + 130 + index * 45, WHITE)
+    draw_centered(screen, 40, "P resume - S settings - M menu", SCREEN_HEIGHT - 120)
+
+
+def draw_game_over_overlay(screen, match):
+    draw_overlay(screen, 215)
+    winner = "YOU WIN" if match.user_score > match.ai_score else "AI WINS"
+    draw_centered(screen, 110, winner, SCREEN_HEIGHT // 3)
+    draw_centered(
+        screen, 45, f"Final score {match.user_score} - {match.ai_score}", SCREEN_HEIGHT // 2
+    )
+    draw_centered(screen, 45, "ENTER for the menu - ESC to quit", SCREEN_HEIGHT * 2 // 3)
+
+
+def game_loop(screen, settings, formation):
+    """Play one match. Returns 'QUIT' or 'MENU'."""
+    clock = pygame.time.Clock()
+    match = Match(settings, formation)
+    paused = False
+
+    while True:
+        # Real elapsed time, expressed in reference frames and capped so a
+        # hitch cannot teleport the puck through a player.
+        scale = min(clock.tick(REFERENCE_FPS) / 1000.0, MAX_FRAME_TIME) * REFERENCE_FPS
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return 'QUIT'
+            if event.type != pygame.KEYDOWN:
+                continue
+
+            if match.finished:
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_m):
+                    return 'MENU'
+                if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                    return 'QUIT'
+            elif event.key in (pygame.K_p, pygame.K_ESCAPE):
+                paused = not paused
+                if not paused:
+                    match.restart_face_off()
+            elif paused and event.key == pygame.K_m:
+                return 'MENU'
+            elif paused and event.key == pygame.K_s:
+                if not show_settings_menu(screen, settings):
+                    return 'QUIT'
+            elif not paused and event.key == pygame.K_SPACE:
+                match.press_face_off()
+
+        if not paused:
+            match.update(pygame.key.get_pressed(), scale)
+
+        # The world first, overlays on top, a single flip per frame.
+        match.draw(screen)
+        if match.finished:
+            draw_game_over_overlay(screen, match)
+        elif paused:
+            draw_pause_overlay(screen)
+        pygame.display.flip()
+
 
 def main():
     pygame.init()
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
     pygame.display.set_caption("Hockey Pong")
 
-    while True:
-        game_loop(screen)
-        # The old menu logic is removed, so the game will restart in the 4v3 format
-        # If you want to be able to quit, we can adjust the game_loop to return a status
-    
-    pygame.quit()
+    settings = Settings()
+    try:
+        while True:
+            formation = show_menu(screen, settings)
+            if formation == 'QUIT':
+                break
+            if game_loop(screen, settings, formation) == 'QUIT':
+                break
+    finally:
+        pygame.quit()
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
