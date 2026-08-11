@@ -1,18 +1,28 @@
 """Static configuration and the mutable runtime settings object.
 
 Speeds and distances are expressed in pixels per *reference frame*
-(1/REFERENCE_FPS of a second). The simulation scales them by the real frame
-time, so the game plays identically at any frame rate while the numbers shown
-in the settings menu stay easy to reason about.
+(1/REFERENCE_FPS of a second). The simulation advances in whole reference
+frames and the loop runs as many of them as the elapsed real time is worth, so
+the game plays identically at any frame rate while the numbers shown in the
+settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
 SCREEN_WIDTH = 400
 SCREEN_HEIGHT = 200
+
+# Length of a simulation step, and the unit every speed below is written in.
+# This is *not* a frame-rate limit: raising it shrinks the step, so the same
+# speed numbers cover less ground and the whole game slows down. Change
+# RENDER_FPS_CAP to alter the frame rate; leave this alone to keep the feel.
 REFERENCE_FPS = 60
-# Never advance the simulation by more than this in one step, otherwise a
-# window drag or a stalled frame lets the puck tunnel through everything.
-MAX_FRAME_TIME = 3.0 / REFERENCE_FPS
+FIXED_STEP = 1.0 / REFERENCE_FPS
+# Frames per second the display is limited to; 0 draws as fast as it can.
+RENDER_FPS_CAP = 0
+# The most real time one frame will catch up on. A window drag or a breakpoint
+# can leave an arbitrarily large gap, and replaying all of it would stall the
+# loop for longer still, so whatever is left over is dropped.
+MAX_CATCH_UP_TIME = 0.25
 
 # --- Scaling ---------------------------------------------------------------
 # Every length below is written for a reference window this tall and scaled to
@@ -26,6 +36,8 @@ SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
 MIN_FONT_SIZE = 12
 TEXT_MARGIN = 0.04   # fraction of the width kept clear on each side
 LINE_SPACING = 1.25  # multiple of a line's height between stacked lines
+FPS_FONT_SIZE = 26   # design size of the frame-rate readout
+FPS_MARGIN = 6       # design distance of the readout from the top-left corner
 
 
 def scale_px(value):

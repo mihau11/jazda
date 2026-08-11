@@ -27,6 +27,11 @@ python src/main.py
 | Settings (while paused, or from the menu) | `S` |
 | Back to the menu (while paused) | `M` |
 
+Shooting is semi-automatic: a shoot key swings the stick once, on the press.
+If the puck is out of reach at that moment the swing misses — the swing is not
+held until the puck arrives, so a further shot needs a release and another
+press.
+
 The menu picks one of four formations with `LEFT`/`RIGHT`, starts with `ENTER`
 and quits with `ESC`.
 
@@ -63,9 +68,12 @@ settings menu (`S`) is there to fine-tune.
 
 ## Notes on the simulation
 
-* Speeds and distances are in **pixels per reference frame** (1/60 s). Every
-  update is scaled by the real frame time, so the game plays the same at any
-  frame rate, and a stalled frame is capped to avoid tunnelling.
+* Speeds and distances are in **pixels per reference frame** (1/60 s, set by
+  `REFERENCE_FPS`). The loop runs one fixed step per reference frame of elapsed
+  real time, so the game plays at the same speed at any frame rate and no step
+  is ever large enough to tunnel the puck through a player. Drawing is capped
+  separately by `RENDER_FPS_CAP` (0 for uncapped), and the current frame rate is
+  shown in the corner.
 * Runtime settings live in a single `Settings` instance that every object reads
   through, so a change in the settings menu applies immediately.
 * If friction ever kills the puck, a stall timer starts a fresh face-off rather

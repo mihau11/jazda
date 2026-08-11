@@ -270,10 +270,18 @@ class Player:
 class UserPlayer(Player):
     """The human-controlled skater."""
 
+    # Every key that swings the stick, aimed shot included.
+    SHOOT_KEYS = (
+        pygame.K_i, pygame.K_COMMA, pygame.K_j, pygame.K_l,
+        pygame.K_u, pygame.K_o, pygame.K_m, pygame.K_PERIOD,
+        pygame.K_k,
+    )
+
     def __init__(self, settings, zone):
         super().__init__(settings, 'user', *home_spot(zone, 'user'), BLUE)
         self.zone = zone
         self.position = 'left_attack'
+        self._held_shoot_keys = frozenset()
 
     @property
     def speed(self):
@@ -297,7 +305,32 @@ class UserPlayer(Player):
         self.clamp_to_field()
         self._handle_shooting(keys, puck, opponent_goal, boosting)
 
+    def track_keys(self, keys):
+        """Follow the shoot keys while play is stopped.
+
+        A key held through a regroup or a face-off is then already known to be
+        down, so resuming play does not read it as a fresh press.
+        """
+        self._take_presses(keys)
+
+    def _take_presses(self, keys):
+        """Return the shoot keys that went down since the last frame."""
+        held = frozenset(key for key in self.SHOOT_KEYS if keys[key])
+        pressed = held - self._held_shoot_keys
+        self._held_shoot_keys = held
+        return pressed
+
     def _handle_shooting(self, keys, puck, opponent_goal, boosting):
+        """Semi-automatic striking: one swing per press.
+
+        Only keys that went down this frame swing the stick, so a press that
+        finds the puck out of reach simply misses instead of holding the swing
+        until the puck arrives. Another shot needs another press.
+        """
+        pressed = self._take_presses(keys)
+        if not pressed:
+            return
+
         strike_speed = self.settings.puck_speed
         if boosting:
             strike_speed *= PLAYER_BOOST_MULTIPLIER
@@ -314,11 +347,11 @@ class UserPlayer(Player):
             pygame.K_PERIOD: (diagonal, diagonal),    # down-right
         }
         for key, (dx, dy) in directions.items():
-            if keys[key] and self.strike(puck, dx, dy):
+            if key in pressed and self.strike(puck, dx, dy):
                 return
 
         # Aimed shot: pick a random spot inside the opponent's goal mouth.
-        if keys[pygame.K_k]:
+        if pygame.K_k in pressed:
             goal_x = opponent_goal[0]
             goal_y = random.uniform(GOAL_Y_START, GOAL_Y_END)
             angle = math.atan2(goal_y - self.y, goal_x - self.x)

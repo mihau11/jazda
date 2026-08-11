@@ -22,15 +22,18 @@ from classes import (  # noqa: E402
 )
 from config import (  # noqa: E402
     FACE_OFF_WINDOW,
+    FIXED_STEP,
     GOAL_DEPTH,
     GOAL_Y_START,
+    MAX_CATCH_UP_TIME,
     PUCK_FRICTION,
+    REFERENCE_FPS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     Settings,
     ZONES,
 )
-from main import Match, build_teams, resolve_player_overlaps  # noqa: E402
+from main import Match, advance, build_teams, resolve_player_overlaps  # noqa: E402
 
 
 class FakeClock:
@@ -182,6 +185,34 @@ class StrikeTest(unittest.TestCase):
         self.player.handle_input(pressed(pygame.K_i), self.puck, config.AI_GOAL_POS, 1.0)
         self.assertLess(self.puck.dy, 0)
         self.assertAlmostEqual(self.puck.dx, 0.0, places=6)
+
+    def test_a_held_shoot_key_swings_only_once(self):
+        out_of_reach = self.player.x + self.player.reach + self.puck.radius + 5
+        self.puck.x, self.puck.y = out_of_reach, self.player.y
+        self.puck.dx = self.puck.dy = 0.0
+
+        # A press with the puck out of reach misses, and holding the key does
+        # not swing again once the puck comes within reach.
+        held = pressed(pygame.K_i)
+        self.player.handle_input(held, self.puck, config.AI_GOAL_POS, 1.0)
+        self.puck.x = self.player.x
+        self.clock.advance(config.STRIKE_COOLDOWN + 0.1)
+        self.player.handle_input(held, self.puck, config.AI_GOAL_POS, 1.0)
+        self.assertAlmostEqual(self.puck.dy, 0.0, places=6)
+
+        # Releasing and pressing again strikes.
+        self.player.handle_input(pressed(), self.puck, config.AI_GOAL_POS, 1.0)
+        self.player.handle_input(held, self.puck, config.AI_GOAL_POS, 1.0)
+        self.assertLess(self.puck.dy, 0)
+
+    def test_a_key_held_through_a_face_off_is_not_a_fresh_press(self):
+        held = pressed(pygame.K_i)
+        self.player.track_keys(held)
+        self.puck.x, self.puck.y = self.player.x, self.player.y
+        self.puck.dx = self.puck.dy = 0.0
+
+        self.player.handle_input(held, self.puck, config.AI_GOAL_POS, 1.0)
+        self.assertAlmostEqual(self.puck.dy, 0.0, places=6)
 
     def test_boost_doubles_movement(self):
         start_x = self.player.x
@@ -512,6 +543,50 @@ class MatchTest(unittest.TestCase):
             self.assertLessEqual(player.x, SCREEN_WIDTH)
             self.assertGreaterEqual(player.y, 0)
             self.assertLessEqual(player.y, SCREEN_HEIGHT)
+
+
+class FixedStepLoopTest(unittest.TestCase):
+    """Elapsed real time must buy the same simulation at any frame rate."""
+
+    class StepCounter:
+        """Stands in for a Match, recording how often it is stepped."""
+
+        def __init__(self):
+            self.steps = 0
+            self.scales = set()
+
+        def update(self, keys, scale):
+            self.steps += 1
+            self.scales.add(scale)
+
+    def run_one_second(self, fps):
+        match = self.StepCounter()
+        owed = 0.0
+        for _ in range(fps):
+            owed = advance(match, pressed(), owed + 1.0 / fps)
+        return match
+
+    def test_a_second_of_play_is_the_same_at_any_frame_rate(self):
+        # Regression: capping the per-frame time step threw the excess away, so
+        # anything below the cap's frame rate ran the game in slow motion.
+        for fps in (15, 30, 60, 144, 600):
+            match = self.run_one_second(fps)
+            self.assertAlmostEqual(
+                match.steps, REFERENCE_FPS, delta=1, msg=f"at {fps} FPS",
+            )
+            self.assertEqual(match.scales, {1.0}, "steps must be whole frames")
+
+    def test_time_shorter_than_a_step_is_carried_not_dropped(self):
+        match = self.StepCounter()
+        owed = advance(match, pressed(), FIXED_STEP * 0.6)
+        self.assertEqual(match.steps, 0)
+        advance(match, pressed(), owed + FIXED_STEP * 0.6)
+        self.assertEqual(match.steps, 1)
+
+    def test_a_long_hitch_is_dropped_rather_than_replayed(self):
+        match = self.StepCounter()
+        advance(match, pressed(), 30.0)
+        self.assertLessEqual(match.steps, math.ceil(MAX_CATCH_UP_TIME / FIXED_STEP))
 
 
 if __name__ == '__main__':

@@ -11,18 +11,21 @@ from config import (
     AI_GOAL_POS,
     BLACK,
     DARK_GRAY,
+    FIXED_STEP,
+    FPS_FONT_SIZE,
+    FPS_MARGIN,
     GOAL_DEPTH,
     GOAL_HEIGHT,
     GOAL_Y_END,
     GOAL_Y_START,
     LINE_SPACING,
-    MAX_FRAME_TIME,
+    MAX_CATCH_UP_TIME,
     MIN_FONT_SIZE,
     ORANGE,
     PUCK_STALL_SPEED,
     PUCK_STALL_TIMEOUT,
     RED,
-    REFERENCE_FPS,
+    RENDER_FPS_CAP,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     SCALE,
@@ -47,7 +50,7 @@ AI_POSITIONS = ('left_attack', 'right_defense', 'right_attack', 'left_defense')
 
 CONTROLS = (
     "Move: W A S D          Boost: hold SPACE",
-    "Shoot: I J K L , . U O M      (K aims at the goal)",
+    "Shoot: tap I J K L , . U O M      (K aims at the goal)",
     "Face-off: SPACE when the puck turns red",
 )
 
@@ -96,6 +99,17 @@ def draw_block(screen, rows, center, gap=LINE_SPACING):
         screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, int(y)))
         y += surface.get_height() * gap
     return y
+
+
+def draw_fps(screen, fps):
+    """Draw the frame rate in the top-left corner.
+
+    Its own font size rather than ``fitted_font``: the text changes every
+    frame, and that helper caches a size per string.
+    """
+    font = get_font(max(MIN_FONT_SIZE, round(FPS_FONT_SIZE * SCALE)))
+    margin = round(FPS_MARGIN * SCALE)
+    screen.blit(font.render(f"{fps:.0f} FPS", True, ORANGE), (margin, margin))
 
 
 def build_teams(settings, formation):
@@ -198,6 +212,7 @@ class Match:
         for goalie in self.goalies:
             goalie.return_to_zone(scale)
         self._sync_velocities(scale)
+        self.user_player.track_keys(keys)
         if all(home):
             self.puck.reset()
             self.face_off.start()
@@ -206,6 +221,7 @@ class Match:
     def _update_face_off(self, keys, scale):
         self.puck.color = RED if self.face_off.armed else BLACK
         self._sync_velocities(scale)
+        self.user_player.track_keys(keys)
         winner = self.face_off.update()
         if not winner:
             return
@@ -388,16 +404,31 @@ def draw_game_over_overlay(screen, match):
     draw_block(screen, [(45, "ENTER for the menu - ESC to quit", ORANGE)], center=0.75)
 
 
+def advance(match, keys, owed):
+    """Run whole fixed steps out of ``owed`` seconds; return what is left over.
+
+    One step per reference frame of elapsed time. Stepping the simulation
+    rather than stretching a single update by the frame time is what keeps the
+    game running at the same speed whatever the frame rate is, and keeps every
+    step small enough that the puck cannot tunnel through a player. The
+    remainder is carried into the next frame, so no time is lost or invented.
+    """
+    owed = min(owed, MAX_CATCH_UP_TIME)
+    while owed >= FIXED_STEP:
+        match.update(keys, 1.0)
+        owed -= FIXED_STEP
+    return owed
+
+
 def game_loop(screen, settings, formation):
     """Play one match. Returns 'QUIT' or 'MENU'."""
     clock = pygame.time.Clock()
     match = Match(settings, formation)
     paused = False
+    owed = 0.0  # simulation time the loop still has to run, in seconds
 
     while True:
-        # Real elapsed time, expressed in reference frames and capped so a
-        # hitch cannot teleport the puck through a player.
-        scale = min(clock.tick(REFERENCE_FPS) / 1000.0, MAX_FRAME_TIME) * REFERENCE_FPS
+        frame_time = clock.tick(RENDER_FPS_CAP) / 1000.0
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -422,8 +453,11 @@ def game_loop(screen, settings, formation):
             elif not paused and event.key == pygame.K_SPACE:
                 match.press_face_off()
 
-        if not paused:
-            match.update(pygame.key.get_pressed(), scale)
+        if paused:
+            # A pause owes the simulation nothing; resuming must not fast-forward.
+            owed = 0.0
+        else:
+            owed = advance(match, pygame.key.get_pressed(), owed + frame_time)
 
         # The world first, overlays on top, a single flip per frame.
         match.draw(screen)
@@ -431,6 +465,8 @@ def game_loop(screen, settings, formation):
             draw_game_over_overlay(screen, match)
         elif paused:
             draw_pause_overlay(screen)
+        # Last, so an overlay does not dim the readout.
+        draw_fps(screen, clock.get_fps())
         pygame.display.flip()
 
 
