@@ -8,19 +8,27 @@ import pygame
 
 from classes import AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer
 from config import (
+    AI_GOAL_LINE,
     AI_GOAL_POS,
     BLACK,
+    BLUE,
+    BLUE_LINE_INSET,
+    BOARDS,
+    BOARD_THICKNESS,
+    CENTER_CIRCLE_RADIUS,
+    CORNER_RADIUS,
+    CREASE,
+    CREASE_RADIUS,
     DARK_GRAY,
+    FACE_OFF_SPOT_RADIUS,
     FIXED_STEP,
     FPS_FONT_SIZE,
     FPS_MARGIN,
-    GOAL_DEPTH,
-    GOAL_HEIGHT,
-    GOAL_Y_END,
-    GOAL_Y_START,
     LINE_SPACING,
+    LINE_THICKNESS,
     MAX_CATCH_UP_TIME,
     MIN_FONT_SIZE,
+    NETTING,
     ORANGE,
     PUCK_STALL_SPEED,
     PUCK_STALL_TIMEOUT,
@@ -30,28 +38,55 @@ from config import (
     SCREEN_WIDTH,
     SCALE,
     SETTINGS_SPEC,
+    SURROUND,
     TEXT_MARGIN,
+    USER_GOAL_LINE,
     USER_GOAL_POS,
     WHITE,
+    ZONE_CIRCLE_OFFSET_X,
+    ZONE_CIRCLE_OFFSET_Y,
     Settings,
     ZONES,
 )
+from rink import GOALS, ice_span
+from tactics import TeamBrain
 
 # Formation N fields the user plus (N - 2) AI team-mates against (N - 1) AI
-# skaters; formation 1 is goalies only.
+# skaters; formation 1 is goalies only and 6 is a full line each way.
 FORMATIONS = {
     1: "Goalkeepers and User Player",
     2: "User vs 1 AI Player",
     3: "User + 1 AI vs 2 AI Players",
     4: "User + 2 AI vs 3 AI Players",
+    5: "User + 3 AI vs 4 AI Players",
+    6: "Full lines: User + 4 AI vs 5 AI",
 }
-USER_AI_POSITIONS = ('left_defense', 'right_attack', 'right_defense')
-AI_POSITIONS = ('left_attack', 'right_defense', 'right_attack', 'left_defense')
+# The same formations with the user's centre played by a computer skater too,
+# which makes every one of them an even match with nobody on the sticks.
+SPECTATOR_FORMATIONS = {
+    1: "Goalkeepers only",
+    2: "1 AI vs 1 AI",
+    3: "2 AI vs 2 AI",
+    4: "3 AI vs 3 AI",
+    5: "4 AI vs 4 AI",
+    6: "Full lines: 5 AI vs 5 AI",
+}
+# The user takes the centre, so its team-mates fill in around it. Both lists
+# alternate defence and forward, which keeps the smaller formations balanced
+# instead of fielding three forwards and nobody at the back.
+USER_AI_POSITIONS = ('left_defense', 'right_wing', 'right_defense', 'left_wing')
+USER_POSITIONS = ('center',) + USER_AI_POSITIONS
+AI_POSITIONS = ('center', 'right_defense', 'left_wing', 'left_defense', 'right_wing')
 
 CONTROLS = (
     "Move: W A S D          Boost: hold SPACE",
     "Shoot: tap I J K L , . U O M      (K aims at the goal)",
     "Face-off: SPACE when the puck turns red",
+)
+SPECTATOR_CONTROLS = (
+    "Nothing to play: both lines are computer-played",
+    "Face-offs settle themselves, so there is no draw to win",
+    "Pause with P or ESC to tune the game as it runs",
 )
 
 _FONT_CACHE = {}
@@ -112,12 +147,96 @@ def draw_fps(screen, fps):
     screen.blit(font.render(f"{fps:.0f} FPS", True, ORANGE), (margin, margin))
 
 
-def build_teams(settings, formation):
-    """Create the user skater plus both AI line-ups for a formation."""
-    user_player = UserPlayer(settings, ZONES['user']['left_attack'])
+def draw_rink(screen):
+    """The ice itself: rounded boards, zone lines, circles, creases and nets."""
+    screen.fill(SURROUND)
+    ice = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
+    corner = int(CORNER_RADIUS)
+    pygame.draw.rect(screen, WHITE, ice, border_radius=corner)
+
+    for goal in GOALS:
+        _draw_crease(screen, goal)
+
+    # Every line stops where the ice does, so none of them runs over a
+    # rounded corner and out onto the surround.
+    lines = (
+        (USER_GOAL_LINE, RED), (AI_GOAL_LINE, RED),
+        (BLUE_LINE_INSET, BLUE), (SCREEN_WIDTH - BLUE_LINE_INSET, BLUE),
+        (SCREEN_WIDTH / 2, RED),
+    )
+    for x, color in lines:
+        top, bottom = ice_span(x)
+        pygame.draw.line(screen, color, (x, top), (x, bottom), LINE_THICKNESS)
+
+    _draw_face_off_marks(screen)
+    for goal in GOALS:
+        _draw_net(screen, goal)
+    pygame.draw.rect(screen, BOARDS, ice, width=BOARD_THICKNESS, border_radius=corner)
+
+
+def _draw_crease(screen, goal):
+    """The half-circle in front of a goal, cut off at the goal line."""
+    center_x, center_y = goal.center
+    ice_side = min(center_x, center_x + goal.depth_dir * -CREASE_RADIUS)
+    clip = pygame.Rect(int(ice_side), 0, int(CREASE_RADIUS), SCREEN_HEIGHT)
+    screen.set_clip(clip)
+    pygame.draw.circle(screen, CREASE, (int(center_x), int(center_y)), int(CREASE_RADIUS))
+    pygame.draw.circle(screen, BLUE, (int(center_x), int(center_y)),
+                       int(CREASE_RADIUS), LINE_THICKNESS)
+    screen.set_clip(None)
+
+
+def _draw_face_off_marks(screen):
+    """The centre circle and the four end-zone circles, each with its spot."""
+    middle = (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2)
+    pygame.draw.circle(screen, BLUE, middle, int(CENTER_CIRCLE_RADIUS), LINE_THICKNESS)
+    pygame.draw.circle(screen, RED, middle, FACE_OFF_SPOT_RADIUS)
+
+    for goal_line, inward in ((USER_GOAL_LINE, 1), (AI_GOAL_LINE, -1)):
+        x = int(goal_line + inward * ZONE_CIRCLE_OFFSET_X)
+        for side in (-1, 1):
+            y = int(SCREEN_HEIGHT / 2 + side * ZONE_CIRCLE_OFFSET_Y)
+            pygame.draw.circle(screen, RED, (x, y), int(CENTER_CIRCLE_RADIUS),
+                               LINE_THICKNESS)
+            pygame.draw.circle(screen, RED, (x, y), FACE_OFF_SPOT_RADIUS)
+
+
+def _draw_net(screen, goal):
+    """A net standing on its goal line: mesh inside, and open at the mouth.
+
+    The frame is drawn on three sides only, since the fourth is the opening the
+    puck goes through — the same opening the physics leaves free.
+    """
+    left, top, right, bottom = goal.bounds
+    frame = pygame.Rect(int(left), int(top), int(right - left), int(bottom - top))
+    pygame.draw.rect(screen, NETTING, frame)
+
+    mouth_x = int(goal.line_x)
+    back_x = int(goal.back_x)
+    for start, end in (((mouth_x, frame.top), (back_x, frame.top)),
+                       ((mouth_x, frame.bottom), (back_x, frame.bottom)),
+                       ((back_x, frame.top), (back_x, frame.bottom))):
+        pygame.draw.line(screen, RED, start, end, LINE_THICKNESS)
+
+    # The posts: short stubs marking where the mouth ends.
+    post = max(LINE_THICKNESS, int(FACE_OFF_SPOT_RADIUS))
+    for y in (frame.top, frame.bottom):
+        pygame.draw.circle(screen, RED, (mouth_x, y), post // 2 + 1)
+
+
+def build_teams(settings, formation, spectator=False):
+    """Create both line-ups for a formation.
+
+    Normally the user takes its side's centre and only its team-mates are
+    computer-played. In spectator mode a computer skater takes that centre
+    instead and ``None`` comes back in the user's place, so the same formation
+    becomes an even bot-versus-bot line-up with nobody on the ice to control.
+    """
+    user_positions = USER_POSITIONS[:max(0, formation - 1)]
+    user_player = None if spectator else UserPlayer(settings, ZONES['user']['center'])
     user_mates = [
         AIPlayer(settings, 'user', position)
-        for position in USER_AI_POSITIONS[:max(0, formation - 2)]
+        for position in (user_positions if spectator else user_positions[1:])
     ]
     ai_players = [
         AIPlayer(settings, 'ai', position)
@@ -153,16 +272,25 @@ class Match:
 
     States: PLAYING -> REGROUP -> FACE_OFF -> PLAYING, ending in GAME_OVER
     once a team reaches the score limit.
+
+    In spectator mode there is no human skater: both sides are run by their
+    brains and the face-offs settle themselves, so the match plays itself out
+    with nothing to control.
     """
 
-    def __init__(self, settings, formation):
+    def __init__(self, settings, formation, spectator=False):
         self.settings = settings
+        self.spectator = spectator
         self.puck = Puck(settings)
-        self.user_player, self.user_mates, self.ai_players = build_teams(settings, formation)
-        self.user_side = [self.user_player] + self.user_mates
+        self.user_player, self.user_mates, self.ai_players = build_teams(
+            settings, formation, spectator)
+        self.user_side = ([] if self.user_player is None else [self.user_player]) + self.user_mates
         self.skaters = self.user_side + self.ai_players
         self.goalies = [Goalkeeper(settings, 'user'), Goalkeeper(settings, 'ai')]
-        self.face_off = FaceOff()
+        # One brain per side, each fed its own goal and the one it attacks.
+        self.user_brain = TeamBrain(settings, 'user', USER_GOAL_POS, AI_GOAL_POS)
+        self.ai_brain = TeamBrain(settings, 'ai', AI_GOAL_POS, USER_GOAL_POS)
+        self.face_off = FaceOff(auto=spectator)
         self.state = 'PLAYING'
         self.user_score = 0
         self.ai_score = 0
@@ -173,7 +301,9 @@ class Match:
         return self.state == 'GAME_OVER'
 
     def press_face_off(self):
-        if self.state == 'FACE_OFF':
+        # A spectator's key press is not an attempt at the draw, and an early
+        # one would otherwise lose a face-off that settles itself anyway.
+        if self.state == 'FACE_OFF' and not self.spectator:
             self.face_off.press()
 
     def restart_face_off(self):
@@ -194,6 +324,10 @@ class Match:
         """Send everyone back to their zones ahead of a new face-off."""
         self._stalled_since = None
         self.state = 'REGROUP'
+        # Nobody is chasing anything during a stoppage, and the read of the ice
+        # that ends one play must not be the first read of the next.
+        self.user_brain.reset()
+        self.ai_brain.reset()
 
     def _sync_velocities(self, scale):
         """Refresh skater velocities.
@@ -212,7 +346,7 @@ class Match:
         for goalie in self.goalies:
             goalie.return_to_zone(scale)
         self._sync_velocities(scale)
-        self.user_player.track_keys(keys)
+        self._track_keys(keys)
         if all(home):
             self.puck.reset()
             self.face_off.start()
@@ -221,25 +355,52 @@ class Match:
     def _update_face_off(self, keys, scale):
         self.puck.color = RED if self.face_off.armed else BLACK
         self._sync_velocities(scale)
-        self.user_player.track_keys(keys)
+        self._track_keys(keys)
         winner = self.face_off.update()
         if not winner:
             return
-        if winner == 'user':
-            target = self.user_player
-        else:
-            target = self.ai_players[0] if self.ai_players else self.goalies[1]
+        target = self._draw_receiver(winner)
         self.puck.color = BLACK
         self.puck.aim_at(target.x, target.y)
         self._stalled_since = None
         self.state = 'PLAYING'
 
+    def _track_keys(self, keys):
+        """Follow the human's shoot keys while play is stopped, if there is one."""
+        if self.user_player is not None:
+            self.user_player.track_keys(keys)
+
+    def _draw_receiver(self, winner):
+        """The skater a won face-off is drawn back to.
+
+        A human takes its own draw. A computer side gives it to its deepest
+        player, as a real centre does: back to safety and out from there,
+        rather than forward into the crowd around the puck.
+        """
+        if winner == 'user' and self.user_player is not None:
+            return self.user_player
+        players, goal, goalie = (
+            (self.user_side, USER_GOAL_POS, self.goalies[0]) if winner == 'user'
+            else (self.ai_players, AI_GOAL_POS, self.goalies[1])
+        )
+        if not players:
+            return goalie
+        return min(players,
+                   key=lambda player: math.dist((player.x, player.y), goal))
+
     def _update_play(self, keys, scale):
-        self.user_player.handle_input(keys, self.puck, AI_GOAL_POS, scale)
+        # Each side reads the play once, then its skaters carry out their part.
+        user_plan = self.user_brain.plan(
+            self.puck, self.user_side, self.ai_players, self.goalies[1])
+        ai_plan = self.ai_brain.plan(
+            self.puck, self.ai_players, self.user_side, self.goalies[0])
+
+        if self.user_player is not None:
+            self.user_player.handle_input(keys, self.puck, AI_GOAL_POS, scale)
         for player in self.ai_players:
-            player.update(self.puck, USER_GOAL_POS, self.ai_players, scale)
+            player.update(self.puck, ai_plan[player], scale)
         for player in self.user_mates:
-            player.update(self.puck, AI_GOAL_POS, self.user_side, scale)
+            player.update(self.puck, user_plan[player], scale)
 
         self.puck.move(scale)
         self.puck.bounce()
@@ -253,22 +414,26 @@ class Match:
             player.collide_with_puck(self.puck)
 
         for goalie in self.goalies:
+            mates, rivals = (
+                (self.user_side, self.ai_players) if goalie.team == 'user'
+                else (self.ai_players, self.user_side)
+            )
             goalie.update(self.puck, scale)
-            goalie.check_block(self.puck)
+            goalie.check_block(self.puck, mates, rivals)
 
         if self._check_goal():
             return
         self._check_stall()
 
     def _check_goal(self):
-        puck = self.puck
-        in_mouth = GOAL_Y_START < puck.y < GOAL_Y_END
-        if in_mouth and puck.x - puck.radius <= GOAL_DEPTH:
-            self.ai_score += 1
-        elif in_mouth and puck.x + puck.radius >= SCREEN_WIDTH - GOAL_DEPTH:
-            self.user_score += 1
-        else:
+        """A goal is the puck in a net, which it can only reach via the mouth."""
+        scored = next((goal for goal in GOALS if goal.scored(self.puck)), None)
+        if scored is None:
             return False
+        if scored.team == 'user':
+            self.ai_score += 1
+        else:
+            self.user_score += 1
 
         if max(self.user_score, self.ai_score) >= self.settings.score_limit:
             self._stalled_since = None
@@ -287,17 +452,7 @@ class Match:
             self._restart_play()
 
     def draw(self, screen):
-        screen.fill(WHITE)
-        pygame.draw.line(
-            screen, RED, (SCREEN_WIDTH // 2, 0), (SCREEN_WIDTH // 2, SCREEN_HEIGHT),
-            max(1, round(5 * SCALE)),
-        )
-        pygame.draw.rect(screen, RED, (0, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT))
-        pygame.draw.rect(
-            screen, RED,
-            (SCREEN_WIDTH - GOAL_DEPTH, GOAL_Y_START, GOAL_DEPTH, GOAL_HEIGHT),
-        )
-
+        draw_rink(screen)
         self.puck.draw(screen)
         for goalie in self.goalies:
             goalie.draw(screen)
@@ -308,14 +463,15 @@ class Match:
         y += draw_centered(
             screen, 74, f"{self.user_score} - {self.ai_score}", y, BLACK
         ) * LINE_SPACING
-        if self.state == 'FACE_OFF':
+        if self.state == 'FACE_OFF' and not self.spectator:
             hint = "NOW!" if self.face_off.armed else "Press SPACE when the puck turns red"
             draw_centered(screen, 32, hint, y, BLACK)
 
 
 def show_menu(screen, settings):
-    """Formation picker. Returns a formation number or 'QUIT'."""
+    """Formation and mode picker. Returns ``(formation, spectator)`` or 'QUIT'."""
     selected = max(FORMATIONS)
+    spectator = False
     while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -328,20 +484,29 @@ def show_menu(screen, settings):
                 selected = max(min(FORMATIONS), selected - 1)
             elif event.key == pygame.K_RIGHT:
                 selected = min(max(FORMATIONS), selected + 1)
+            elif event.key in (pygame.K_UP, pygame.K_DOWN, pygame.K_o):
+                spectator = not spectator
             elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                return selected
+                return selected, spectator
             elif event.key == pygame.K_s:
                 if not show_settings_menu(screen, settings):
                     return 'QUIT'
 
+        labels = SPECTATOR_FORMATIONS if spectator else FORMATIONS
+        mode = ("OBSERVER - watch bots play"
+                if spectator else "PLAYER - you at centre")
         screen.fill(DARK_GRAY)
         draw_block(screen, [
             (200, str(selected), ORANGE),
-            (40, FORMATIONS[selected], ORANGE),
+            (40, labels[selected], ORANGE),
         ], center=0.30)
-        draw_block(screen, [(30, line, WHITE) for line in CONTROLS], center=0.63)
+        draw_block(screen, [(38, mode, ORANGE)], center=0.50)
         draw_block(screen, [
-            (35, "LEFT/RIGHT choose - ENTER start", WHITE),
+            (30, line, WHITE)
+            for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
+        ], center=0.65)
+        draw_block(screen, [
+            (35, "LEFT/RIGHT choose - UP/DOWN mode - ENTER start", WHITE),
             (35, "S settings - ESC quit", WHITE),
         ], center=0.88)
         pygame.display.flip()
@@ -387,16 +552,23 @@ def draw_overlay(screen, alpha):
     screen.blit(overlay, (0, 0))
 
 
-def draw_pause_overlay(screen):
+def draw_pause_overlay(screen, spectator=False):
     draw_overlay(screen, 190)
     draw_block(screen, [(100, "PAUSED", ORANGE)], center=0.20)
-    draw_block(screen, [(40, line, WHITE) for line in CONTROLS], center=0.50, gap=1.5)
+    draw_block(screen, [
+        (40, line, WHITE)
+        for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
+    ], center=0.50, gap=1.5)
     draw_block(screen, [(40, "P resume - S settings - M menu", ORANGE)], center=0.82)
 
 
 def draw_game_over_overlay(screen, match):
     draw_overlay(screen, 215)
-    winner = "YOU WIN" if match.user_score > match.ai_score else "AI WINS"
+    if match.spectator:
+        # Nobody's win to claim, so the sides are named by the colour on the ice.
+        winner = "BLUE WINS" if match.user_score > match.ai_score else "RED WINS"
+    else:
+        winner = "YOU WIN" if match.user_score > match.ai_score else "AI WINS"
     draw_block(screen, [
         (110, winner, ORANGE),
         (45, f"Final score {match.user_score} - {match.ai_score}", ORANGE),
@@ -420,10 +592,10 @@ def advance(match, keys, owed):
     return owed
 
 
-def game_loop(screen, settings, formation):
+def game_loop(screen, settings, formation, spectator=False):
     """Play one match. Returns 'QUIT' or 'MENU'."""
     clock = pygame.time.Clock()
-    match = Match(settings, formation)
+    match = Match(settings, formation, spectator)
     paused = False
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
@@ -464,7 +636,7 @@ def game_loop(screen, settings, formation):
         if match.finished:
             draw_game_over_overlay(screen, match)
         elif paused:
-            draw_pause_overlay(screen)
+            draw_pause_overlay(screen, spectator)
         # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())
         pygame.display.flip()
@@ -478,10 +650,11 @@ def main():
     settings = Settings()
     try:
         while True:
-            formation = show_menu(screen, settings)
-            if formation == 'QUIT':
+            choice = show_menu(screen, settings)
+            if choice == 'QUIT':
                 break
-            if game_loop(screen, settings, formation) == 'QUIT':
+            formation, spectator = choice
+            if game_loop(screen, settings, formation, spectator) == 'QUIT':
                 break
     finally:
         pygame.quit()

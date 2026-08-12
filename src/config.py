@@ -8,8 +8,8 @@ settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 400
-SCREEN_HEIGHT = 200
+SCREEN_WIDTH = 120
+SCREEN_HEIGHT = 80
 
 # Length of a simulation step, and the unit every speed below is written in.
 # This is *not* a frame-rate limit: raising it shrinks the step, so the same
@@ -59,16 +59,49 @@ RED = (255, 0, 0)
 BLUE = (0, 0, 255)
 DARK_GRAY = (64, 64, 64)
 ORANGE = (255, 165, 0)
+SURROUND = (105, 115, 130)   # off the ice, outside the boards
+BOARDS = (35, 40, 55)
+CREASE = (168, 210, 245)
+NETTING = (225, 228, 235)
 
-# --- Field geometry --------------------------------------------------------
-GOAL_HEIGHT = int(SCREEN_HEIGHT * 0.3)
-GOAL_DEPTH = scale_int(5)
+# --- Rink ------------------------------------------------------------------
+# The boards run right around the window with the corners rounded off, and each
+# net stands on a goal line set in from the end boards, so there is ice behind
+# it to work in. src/rink.py turns these numbers into the shape everything on
+# the ice is kept inside.
+CORNER_RADIUS = min(SCREEN_WIDTH, SCREEN_HEIGHT) * 0.30
+GOAL_LINE_INSET = SCREEN_WIDTH * 0.09   # goal line, in from the end boards
+# How far the net stands behind its line, never so far as to leave no ice
+# behind it: the inset is a share of the width and the depth a share of the
+# height, and a tall narrow window would otherwise back the net into the boards.
+NET_DEPTH = min(scale_px(35), GOAL_LINE_INSET * 0.6)
+# Zone lines, placed so the neutral zone is about a quarter of the ice, as it
+# is on a real rink rather than the third a naive split would give.
+BLUE_LINE_INSET = SCREEN_WIDTH * 0.37
+CENTER_CIRCLE_RADIUS = scale_px(110)
+CREASE_RADIUS = scale_px(100)           # wider than the mouth it guards
+BOARD_THICKNESS = max(2, scale_int(6))
+LINE_THICKNESS = max(1, scale_int(4))
+FACE_OFF_SPOT_RADIUS = max(2, scale_int(8))
+# End-zone face-off circles, measured in from the goal line and out from the
+# centre of the ice.
+ZONE_CIRCLE_OFFSET_X = SCREEN_WIDTH * 0.13
+ZONE_CIRCLE_OFFSET_Y = SCREEN_HEIGHT * 0.26
+
+# --- Goals -----------------------------------------------------------------
+# A real mouth is nearer a fifteenth of the width of the ice, which no arcade
+# game would let you score through. This is the compromise: small enough to
+# look like a net standing on the ice, wide enough to shoot at.
+GOAL_HEIGHT = int(SCREEN_HEIGHT * 0.20)
 GOAL_Y_START = (SCREEN_HEIGHT - GOAL_HEIGHT) // 2
 GOAL_Y_END = GOAL_Y_START + GOAL_HEIGHT
-USER_GOAL_POS = (0, SCREEN_HEIGHT // 2)
-AI_GOAL_POS = (SCREEN_WIDTH, SCREEN_HEIGHT // 2)
+USER_GOAL_LINE = GOAL_LINE_INSET
+AI_GOAL_LINE = SCREEN_WIDTH - GOAL_LINE_INSET
+# The middle of each goal mouth: where a shot is aimed and what "our end" and
+# "their end" are measured from.
+USER_GOAL_POS = (USER_GOAL_LINE, SCREEN_HEIGHT // 2)
+AI_GOAL_POS = (AI_GOAL_LINE, SCREEN_HEIGHT // 2)
 GOALKEEPER_WIDTH = scale_int(25)
-GOALKEEPER_INSET = scale_int(10)
 
 # --- Tunable defaults (see Settings) --------------------------------------
 PUCK_SPEED = scale_int(10)
@@ -101,22 +134,82 @@ PUCK_STALL_TIMEOUT = 3.0         # seconds of stalling before a new face-off
 FACE_OFF_DELAY_RANGE = (1.0, 3.0)
 FACE_OFF_WINDOW = 0.5            # reaction window once the puck turns red
 
-# --- Positional play zones -------------------------------------------------
-# (x, y, width, height). The user team defends the left goal, so its attacking
-# zones are the right half of the rink and vice versa.
+# --- Team play -------------------------------------------------------------
+# A side's decisions are made centrally (see src/tactics.py): one skater goes
+# for the puck and the rest take up positions around it. Depths given as a
+# fraction are measured along the line from the puck back to the side's own
+# goal, so they hold their meaning wherever on the rink the play is.
+POSSESSION_RADIUS = scale_px(70)  # how close to the puck counts as having it
+POSSESSION_MEMORY = 1.2          # seconds a side is credited with its last touch
+PHASE_HYSTERESIS = 0.2           # seconds a new phase must hold before it counts
+ROLE_LOCK = 0.5                  # seconds before the puck chaser may be swapped
+ROLE_SWITCH_MARGIN = 0.3         # relative gain a quicker skater needs to take over
+INTERCEPT_STEPS = 90             # frames of puck path a skater will cut off
+SLOT_MARGIN = scale_px(25)       # how far off the boards a target spot stays
+SLOT_SPEED_FACTOR = 0.85         # pace used to hold a position rather than chase
+# Several roles are measured along the line from the puck back to our own goal,
+# so on a full side they would queue up on it. Orders are pushed at least this
+# far apart afterwards, in a few relaxation passes, so no two skaters are ever
+# sent to the same spot.
+SLOT_SPACING = scale_px(90)
+SPACING_PASSES = 3
+SUPPORT_TRAIL = scale_px(90)     # how far behind the puck the support skates
+SUPPORT_FLANK = scale_px(110)    # and how far to its open side
+TRAILER_DEPTH = 0.30             # the safety valve, behind the play
+REAR_GUARD_DEPTH = 0.55          # the last skater back, between puck and net
+REAR_GUARD_FLANK = scale_px(70)  # shaded to the side the puck is not on
+MARK_GOAL_SIDE = scale_px(45)    # how far goal-side of an opponent to stand
+PRESSURE_STANDOFF = scale_px(30) # gap kept when pressuring the puck carrier
+BLOCK_DEPTH = 0.35               # where in the shooting lane a defender stands
+BACKCHECK_DEPTH = 0.45           # how far back a skater caught up ice hustles
+HIGH_DEPTH = 0.25                # how far up ice the outlet forward waits
+PASS_LANE_WIDTH = scale_px(30)   # clearance a pass needs from any opponent
+PASS_LEAD_FACTOR = 1.0           # how much of a receiver's motion is led
+MIN_PASS_GAIN = scale_px(60)     # ground a pass must gain to be worth making
+SHOT_RANGE = SCREEN_WIDTH * 0.55  # farthest a skater will shoot from
+SHOT_ANGLE = 55                  # degrees off the goal line a shot needs
+SHOT_LANE_WIDTH = scale_px(20)   # clearance a shot needs from any opponent
+GOAL_AIM_INSET = scale_px(15)    # how far inside a post a shot is aimed
+CARRY_POWER = 0.35               # strike power that nudges the puck along
+CARRY_LOOKAHEAD = scale_px(140)  # how far ahead of the puck a carry is aimed
+DUMP_PRESSURE = scale_px(80)     # opponent proximity that forces the puck deep
+DUMP_POWER = 1.1
+DUMP_DEPTH = SCREEN_WIDTH * 0.12  # how far short of the end wall a dump lands
+OUTLET_RANGE = SCREEN_WIDTH * 0.5   # how far up ice a goalie looks for a pass
+OUTLET_MIN_RANGE = scale_px(120)    # closer than this and a clearance is wasted
+# Skill drives how the AI thinks rather than how fast it skates: the delay
+# between decisions (it plays off a stale read of the ice in between) and the
+# aiming error on its passes and shots. Both are given for skill 1 and 10.
+AI_SKILL = 7
+AI_REACTION_RANGE = (0.35, 0.05)     # seconds between decisions
+AI_AIM_NOISE_RANGE = (0.30, 0.02)    # radians of aiming error
+AI_MISTAKE_RANGE = (0.40, 0.0)       # chance of passing up the best play
+
+# --- Positions -------------------------------------------------------------
+# Where each position lines up for a face-off, as (x, y, width, height). A full
+# side is a real line: three forwards across the attacking half and a pair of
+# defencemen across its own. The user team defends the left goal, so its
+# forwards work the right half of the rink and the AI team's work the left.
+#
+# These are line-up spots only. Once play starts nobody holds a rectangle —
+# src/tactics.py moves the whole side with the puck.
+_HALF = SCREEN_WIDTH / 2
+_THIRD = SCREEN_HEIGHT / 3
+
+
+def _side_zones(forward_x, defence_x):
+    return {
+        'left_wing': (forward_x, 0, _HALF, _THIRD),
+        'center': (forward_x, _THIRD, _HALF, _THIRD),
+        'right_wing': (forward_x, 2 * _THIRD, _HALF, _THIRD),
+        'left_defense': (defence_x, 0, _HALF, SCREEN_HEIGHT / 2),
+        'right_defense': (defence_x, SCREEN_HEIGHT / 2, _HALF, SCREEN_HEIGHT / 2),
+    }
+
+
 ZONES = {
-    'user': {
-        'left_attack': (SCREEN_WIDTH / 2, 0, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'right_attack': (SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'left_defense': (0, 0, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'right_defense': (0, SCREEN_HEIGHT / 2, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-    },
-    'ai': {
-        'left_attack': (0, 0, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'right_attack': (0, SCREEN_HEIGHT / 2, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'left_defense': (SCREEN_WIDTH / 2, 0, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-        'right_defense': (SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2),
-    },
+    'user': _side_zones(forward_x=_HALF, defence_x=0),
+    'ai': _side_zones(forward_x=0, defence_x=_HALF),
 }
 
 # --- Customizable settings -------------------------------------------------
@@ -130,7 +223,9 @@ SETTINGS_SPEC = (
     ("Player Radius", 'player_radius', (scale_int(10), scale_int(40))),
     ("Goalkeeper Height", 'goalkeeper_height', (scale_int(30), scale_int(100))),
     ("User Speed", 'user_speed', (scale_int(3), scale_int(15))),
+    # Every computer skater, both sides and both goalies, reads this one.
     ("AI Speed", 'ai_speed', (scale_int(2), scale_int(12))),
+    ("AI Skill", 'ai_skill', (1, 10)),
     ("Score Limit", 'score_limit', (1, 20)),
 )
 
@@ -152,12 +247,10 @@ class Settings:
         self.goalkeeper_height = GOALKEEPER_HEIGHT
         self.user_speed = PLAYER_SPEED
         self.ai_speed = AI_SPEED
+        self.ai_skill = AI_SKILL
         self.score_limit = SCORE_LIMIT
 
     def adjust(self, attribute, delta):
         """Nudge a setting by ``delta``, clamped to its allowed range."""
         low, high = SETTINGS_RANGES[attribute]
         setattr(self, attribute, max(low, min(high, getattr(self, attribute) + delta)))
-
-    def team_speed(self, team):
-        return self.user_speed if team == 'user' else self.ai_speed

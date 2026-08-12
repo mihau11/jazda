@@ -19,19 +19,21 @@ from config import (
     FACE_OFF_DELAY_RANGE,
     FACE_OFF_WINDOW,
     GOALKEEPER_CLEAR_ANGLE,
-    GOALKEEPER_INSET,
     GOALKEEPER_SPEED_FACTOR,
     GOALKEEPER_STRIKE_FACTOR,
     GOALKEEPER_WIDTH,
     GOAL_Y_END,
     GOAL_Y_START,
     HOME_OFFSET,
-    PASS_SPEED_FACTOR,
+    OUTLET_MIN_RANGE,
+    OUTLET_RANGE,
+    PASS_LANE_WIDTH,
     PLAYER_BOOST_MULTIPLIER,
     PLAYER_PUSH_FACTOR,
     PREDICTION_STEPS,
     PUCK_FRICTION,
     PUCK_RESTITUTION,
+    PUCK_STALL_SPEED,
     RED,
     RETURN_SPEED_FACTOR,
     SCREEN_HEIGHT,
@@ -41,6 +43,7 @@ from config import (
     STRIKE_SPEED_VARIATION,
     ZONES,
 )
+from rink import GOALS, confine, goal_for, settle_puck
 
 
 def home_spot(zone, team):
@@ -59,6 +62,66 @@ def home_spot(zone, team):
 
 def distance(ax, ay, bx, by):
     return math.hypot(ax - bx, ay - by)
+
+
+def point_to_segment_distance(px, py, ax, ay, bx, by):
+    """Distance from a point to the segment a-b, not to the infinite line.
+
+    A player standing beyond the end of a pass is not in the way of it, which
+    is exactly what the segment (rather than the line) gets right.
+    """
+    dx, dy = bx - ax, by - ay
+    length_squared = dx * dx + dy * dy
+    if length_squared == 0:
+        return distance(px, py, ax, ay)
+    along = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_squared))
+    return distance(px, py, ax + dx * along, ay + dy * along)
+
+
+def lane_is_clear(ax, ay, bx, by, blockers, width):
+    """True if nobody stands inside the corridor from (ax, ay) to (bx, by)."""
+    return all(
+        point_to_segment_distance(blocker.x, blocker.y, ax, ay, bx, by)
+        >= width + blocker.radius
+        for blocker in blockers
+    )
+
+
+class _PuckGhost:
+    """A throwaway copy of the puck, for running its path forward.
+
+    It carries just enough of a puck for the real physics to act on, so a
+    prediction cannot drift away from what will actually happen.
+    """
+
+    __slots__ = ('x', 'y', 'dx', 'dy', 'radius')
+
+    def __init__(self, puck):
+        self.x, self.y = puck.x, puck.y
+        self.dx, self.dy = puck.dx, puck.dy
+        self.radius = puck.radius
+
+
+def simulate_puck(puck, steps):
+    """Yield ``(frames_ahead, x, y)`` samples of where the puck is heading.
+
+    Run through the very same board and net physics the puck itself obeys, so
+    whoever reads the path — a goalie picking its spot, a skater cutting a pass
+    off — sees where the puck really ends up rather than a straight line. Stops
+    early once friction has all but killed it, since every later sample would
+    only repeat the last one.
+    """
+    ghost = _PuckGhost(puck)
+    for frame in range(1, steps + 1):
+        ghost.x += ghost.dx
+        ghost.y += ghost.dy
+        ghost.dx *= PUCK_FRICTION
+        ghost.dy *= PUCK_FRICTION
+
+        in_net = settle_puck(ghost)
+        yield frame, ghost.x, ghost.y
+        if in_net or math.hypot(ghost.dx, ghost.dy) < PUCK_STALL_SPEED:
+            return
 
 
 class Puck:
@@ -107,24 +170,8 @@ class Puck:
         self.dy *= friction
 
     def bounce(self):
-        """Keep the puck inside the rink, apart from the two goal mouths."""
-        radius = self.radius
-
-        if self.y - radius <= 0:
-            self.y = radius
-            self.dy = abs(self.dy)
-        elif self.y + radius >= SCREEN_HEIGHT:
-            self.y = SCREEN_HEIGHT - radius
-            self.dy = -abs(self.dy)
-
-        in_goal_mouth = GOAL_Y_START < self.y < GOAL_Y_END
-
-        if self.x - radius <= 0 and not in_goal_mouth:
-            self.x = radius
-            self.dx = abs(self.dx)
-        elif self.x + radius >= SCREEN_WIDTH and not in_goal_mouth:
-            self.x = SCREEN_WIDTH - radius
-            self.dx = -abs(self.dx)
+        """Keep the puck on the ice: off the boards, and off the nets."""
+        return settle_puck(self)
 
     def reset(self):
         self.x = SCREEN_WIDTH // 2
@@ -139,6 +186,9 @@ class Puck:
 
 class Player:
     zone = None  # subclasses that play a position override this
+    # Whether a team brain gives this player its orders. The human is part of
+    # the side its brain reasons about, but is never told where to go.
+    ai_controlled = False
 
     def __init__(self, settings, team, x, y, color):
         self.settings = settings
@@ -187,8 +237,12 @@ class Player:
         return self.strike(puck, speed * math.cos(angle), speed * math.sin(angle))
 
     def clamp_to_field(self):
-        self.x = max(self.radius, min(self.x, SCREEN_WIDTH - self.radius))
-        self.y = max(self.radius, min(self.y, SCREEN_HEIGHT - self.radius))
+        """Keep this skater on the ice, and out of both nets."""
+        self.x, self.y = confine(self.x, self.y, self.radius)
+        for goal in GOALS:
+            freed = goal.push_out(self.x, self.y, self.radius, open_mouth=False)
+            if freed is not None:
+                self.x, self.y = freed[0], freed[1]
 
     def sync_velocity(self, scale):
         """Derive this frame's skating velocity from the distance covered."""
@@ -280,7 +334,7 @@ class UserPlayer(Player):
     def __init__(self, settings, zone):
         super().__init__(settings, 'user', *home_spot(zone, 'user'), BLUE)
         self.zone = zone
-        self.position = 'left_attack'
+        self.position = 'center'
         self._held_shoot_keys = frozenset()
 
     @property
@@ -359,74 +413,54 @@ class UserPlayer(Player):
 
 
 class AIPlayer(Player):
-    """A zone-playing computer skater."""
+    """A computer skater that carries out the orders its team brain gives it.
+
+    The skater itself holds no tactics: where to go and what to do with the
+    puck arrive as a directive from :class:`tactics.TeamBrain`, which decides
+    for the whole side at once. Only the skater the brain put on the puck is
+    given an action, so team-mates never fight each other for it.
+
+    ``zone`` and ``position`` are kept for spawning and for skating home
+    between face-offs.
+    """
+
+    ai_controlled = True
 
     def __init__(self, settings, team, position):
         self.position = position
         self.zone = ZONES[team][position]
         super().__init__(settings, team, *home_spot(self.zone, team),
                          BLUE if team == 'user' else RED)
+        self.role = None
 
     @property
     def speed(self):
-        return self.settings.team_speed(self.team)
+        """Every computer skater skates at the same speed, both sides alike.
 
-    def update(self, puck, target_goal, teammates, scale):
-        target_x, target_y = self.get_target_position(puck, teammates)
-        self.move_toward(target_x, target_y, self.speed * scale)
+        Reading it off the team would make the human's team-mates as quick as
+        the human, and the two settings do not always round to the same number,
+        so one line would simply be faster than the other.
+        """
+        return self.settings.ai_speed
+
+    def update(self, puck, directive, scale):
+        self.role = directive.role
+        self.move_toward(*directive.target, self.speed * directive.speed_factor * scale)
         self.clamp_to_field()
-        self.handle_striking(puck, target_goal, teammates)
-
-    def get_target_position(self, puck, teammates):
-        """Chase the puck only inside our own zone, and only if nobody closer."""
-        teammate_on_puck = any(
-            distance(mate.x, mate.y, puck.x, puck.y) <= mate.reach + puck.radius
-            for mate in teammates
-            if mate is not self
-        )
-
-        zone_x, zone_y, zone_w, zone_h = self.zone
-        puck_in_zone = (
-            zone_x < puck.x < zone_x + zone_w and zone_y < puck.y < zone_y + zone_h
-        )
-        if teammate_on_puck or not puck_in_zone:
-            return home_spot(self.zone, self.team)
-        return puck.x, puck.y
-
-    def handle_striking(self, puck, target_goal, teammates):
-        my_puck_dist = distance(self.x, self.y, puck.x, puck.y)
-        if my_puck_dist > self.reach + puck.radius:
-            return
-
-        others = [mate for mate in teammates if mate is not self]
-        closest_to_puck = all(
-            my_puck_dist <= distance(mate.x, mate.y, puck.x, puck.y) for mate in others
-        )
-        if not closest_to_puck:
-            return
-
-        goal_x, goal_y = target_goal
-        my_goal_dist = distance(self.x, self.y, goal_x, goal_y)
-        best_mate = min(
-            others,
-            key=lambda mate: distance(mate.x, mate.y, goal_x, goal_y),
-            default=None,
-        )
-
-        if best_mate is not None and distance(best_mate.x, best_mate.y, goal_x, goal_y) < my_goal_dist:
-            self.strike_toward(puck, best_mate.x, best_mate.y, PASS_SPEED_FACTOR)
-        else:
-            self.strike_toward(puck, goal_x, goal_y)
+        if directive.aim is not None:
+            self.strike_toward(puck, *directive.aim, directive.power)
 
 
 class Goalkeeper(Player):
-    """A goalie that tracks the puck's predicted arrival and clears it away."""
+    """A goalie that tracks the puck's predicted arrival and clears it away.
+
+    It stands in the mouth on the ice side of its own goal line, since that is
+    the line the puck has to cross to count.
+    """
 
     def __init__(self, settings, team):
-        if team == 'user':
-            x = GOALKEEPER_INSET
-        else:
-            x = SCREEN_WIDTH - GOALKEEPER_WIDTH - GOALKEEPER_INSET
+        goal = goal_for(team)
+        x = goal.line_x if team == 'user' else goal.line_x - GOALKEEPER_WIDTH
         super().__init__(settings, team, x,
                          SCREEN_HEIGHT // 2 - settings.goalkeeper_height // 2,
                          BLUE if team == 'user' else RED)
@@ -443,7 +477,8 @@ class Goalkeeper(Player):
 
     @property
     def speed(self):
-        return self.settings.team_speed(self.team) * GOALKEEPER_SPEED_FACTOR
+        # Both goalies are computer-played, so both move alike.
+        return self.settings.ai_speed * GOALKEEPER_SPEED_FACTOR
 
     @property
     def is_user_goalie(self):
@@ -461,34 +496,26 @@ class Goalkeeper(Player):
         self._sync_rect()
 
     def predict_puck_y(self, puck):
-        """Simulate the puck forward, with friction and wall bounces."""
+        """Where the puck will cross this goalie's line, bounces included."""
         goal_line = self.rect.centerx
-        x, y = puck.x, puck.y
-        dx, dy = puck.dx, puck.dy
-        if (goal_line - x) * dx <= 0:
+        if (goal_line - puck.x) * puck.dx <= 0:
             return puck.y  # not coming our way
 
-        radius = puck.radius
-        heading = 1 if dx > 0 else -1
-        for _ in range(PREDICTION_STEPS):
+        heading = 1 if puck.dx > 0 else -1
+        y = puck.y
+        for _, x, sample_y in simulate_puck(puck, PREDICTION_STEPS):
+            y = sample_y
             if (goal_line - x) * heading <= 0:
-                break
-            x += dx
-            y += dy
-            dx *= PUCK_FRICTION
-            dy *= PUCK_FRICTION
-            if y - radius <= 0:
-                y = radius
-                dy = abs(dy)
-            elif y + radius >= SCREEN_HEIGHT:
-                y = SCREEN_HEIGHT - radius
-                dy = -abs(dy)
-            if abs(dx) < 0.01:
                 break
         return y
 
-    def check_block(self, puck):
-        """Clear the puck at an angle toward the nearer side wall."""
+    def check_block(self, puck, mates=(), opponents=()):
+        """Stop the puck and put it back in play.
+
+        Given team-mates to look at, the goalie makes the outlet pass a real
+        goalie makes; with nobody open it falls back to banking the puck out
+        toward the nearer wall.
+        """
         self._sync_rect()
         puck_rect = pygame.Rect(
             int(puck.x - puck.radius), int(puck.y - puck.radius),
@@ -497,11 +524,18 @@ class Goalkeeper(Player):
         if not self.rect.colliderect(puck_rect):
             return False
 
-        # Clear toward mid-ice: the user goalie shoots right, the AI one left.
-        base_angle = 0.0 if self.is_user_goalie else math.pi
-        closer_to_top = puck.y < SCREEN_HEIGHT - puck.y
-        offset = math.radians(GOALKEEPER_CLEAR_ANGLE if closer_to_top else -GOALKEEPER_CLEAR_ANGLE)
-        angle = base_angle + offset
+        outlet = self._find_outlet(mates, opponents)
+        if outlet is not None:
+            angle = math.atan2(outlet.y - self.rect.centery,
+                               outlet.x - self.rect.centerx)
+        else:
+            # Clear toward mid-ice: the user goalie shoots right, the AI one left.
+            base_angle = 0.0 if self.is_user_goalie else math.pi
+            closer_to_top = puck.y < SCREEN_HEIGHT - puck.y
+            offset = math.radians(
+                GOALKEEPER_CLEAR_ANGLE if closer_to_top else -GOALKEEPER_CLEAR_ANGLE
+            )
+            angle = base_angle + offset
 
         speed_multiplier = 1.0 + random.uniform(-STRIKE_SPEED_VARIATION, STRIKE_SPEED_VARIATION)
         speed = self.settings.puck_speed * GOALKEEPER_STRIKE_FACTOR * speed_multiplier
@@ -514,6 +548,22 @@ class Goalkeeper(Player):
         else:
             puck.x = self.rect.left - puck.radius
         return True
+
+    def _find_outlet(self, mates, opponents):
+        """The team-mate furthest up ice with a clear lane, if there is one.
+
+        Anyone too close is skipped: a clearance played into a team-mate's back
+        from inside the crease only puts the puck straight back on our net.
+        """
+        forward = 1 if self.is_user_goalie else -1
+        cx, cy = self.rect.centerx, self.rect.centery
+        candidates = [
+            mate for mate in mates
+            if (mate.x - cx) * forward > 0
+            and OUTLET_MIN_RANGE <= distance(cx, cy, mate.x, mate.y) <= OUTLET_RANGE
+            and lane_is_clear(cx, cy, mate.x, mate.y, opponents, PASS_LANE_WIDTH)
+        ]
+        return max(candidates, key=lambda mate: (mate.x - cx) * forward, default=None)
 
     def return_to_zone(self, scale):
         self.move_toward(self.x, SCREEN_HEIGHT / 2 - self.height / 2, self.speed * scale)
@@ -530,9 +580,14 @@ class FaceOff:
 
     All of the contest's state lives here and is cleared in one place by
     :meth:`start`, so a resolved face-off can never leak into the next one.
+
+    With ``auto`` set there is no human to react, so the draw is settled by a
+    coin toss the moment it arms. Timing out instead would hand every single
+    face-off to the same side.
     """
 
-    def __init__(self):
+    def __init__(self, auto=False):
+        self.auto = auto
         self.ready_at = 0.0
         self.armed_at = 0.0
         self.winner = None
@@ -552,6 +607,8 @@ class FaceOff:
         now = time.time()
         if not self.armed and now >= self.ready_at:
             self.armed_at = now
+            if self.auto:
+                self.winner = random.choice(('user', 'ai'))
         if self.armed and self.winner is None and now > self.armed_at + FACE_OFF_WINDOW:
             self.winner = 'ai'
         return self.winner
