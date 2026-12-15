@@ -7,7 +7,9 @@ the ice — the puck and every skater — is held inside that one shape by
 Each goal stands on a goal line set in from the end boards, leaving ice behind
 the net to work in. A net is solid from its sides and its back and open across
 the mouth, which is the only way the puck can get in and the only reason it is
-ever a goal.
+ever a goal. That holds however fast the puck is travelling: the nets are given
+the whole step the puck has taken to test, not merely where it ended up, since
+at speed a single step is longer than the net is deep.
 """
 
 import math
@@ -117,6 +119,17 @@ def bounce_off_boards(puck):
     return hit
 
 
+def _slab(start, delta, low, high):
+    """While a point moving by ``delta`` is between ``low`` and ``high``.
+
+    ``(entry, leave)`` as fractions of the step, or ``None`` if it never is.
+    """
+    if delta == 0:
+        return (-math.inf, math.inf) if low <= start <= high else None
+    first, second = (low - start) / delta, (high - start) / delta
+    return (min(first, second), max(first, second))
+
+
 class Goal:
     """A net standing on its goal line, with ice behind it.
 
@@ -148,12 +161,85 @@ class Goal:
         return left <= x <= right and top < y < bottom
 
     def scored(self, puck):
-        """A puck in the net is a goal, and the mouth is the only way in."""
+        """A puck in the net is a goal, and the mouth is the only way in.
+
+        Which is why this can be asked of a position alone: :func:`settle_puck`
+        leaves the puck inside a net only when the step it just took carried it
+        in across the goal line, between the posts.
+        """
         return self.holds(puck.x, puck.y)
+
+    def hold(self, body):
+        """Keep a body that has crossed the line inside the netting.
+
+        A step quick enough to cross the whole net would otherwise carry the
+        puck out of the back of it, and a puck that is not in the net is not
+        counted as a goal.
+        """
+        left, top, right, bottom = self.bounds
+        inset = min(right - left, bottom - top) / 4
+        depth = min((body.x - self.line_x) * self.depth_dir, right - left - inset)
+        body.x = self.line_x + depth * self.depth_dir
+        body.y = min(max(body.y, top + inset), bottom - inset)
 
     def in_front_of_mouth(self, x, y):
         """On the ice side of the line, level with the opening."""
         return self.y_start < y < self.y_end and (x - self.line_x) * self.depth_dir <= 0
+
+    def crosses_mouth(self, x0, y0, x1, y1):
+        """Whether a step takes a point in across the line, inside the mouth.
+
+        The mouth is the one way into the net, so this is the one step the
+        woodwork must not turn away. It is a question about the step and not
+        about where the step ended: a puck sitting in the net says nothing
+        about which side of the netting it came through.
+        """
+        before = (x0 - self.line_x) * self.depth_dir
+        after = (x1 - self.line_x) * self.depth_dir
+        if before >= 0 or after <= 0:
+            return False    # did not start out on the ice and end up across
+        # Where in the step the line was crossed, and how far up the mouth.
+        share = -before / (after - before)
+        return self.y_start < y0 + (y1 - y0) * share < self.y_end
+
+    def stops(self, x0, y0, x1, y1, radius):
+        """Where the net stops a body stepping from one point to the next.
+
+        Returns ``(x, y, nx, ny)`` as :meth:`push_out` does — the freed
+        position and the outward normal — or ``None`` for a step the woodwork
+        is clear of.
+
+        Testing the step rather than its end is what keeps the netting solid at
+        speed: a shot, a pass or a clearance covers more ground in one step
+        than the net is deep, and a puck that jumped the back or a side of the
+        net would sit inside it without ever having crossed the goal line, to
+        be counted a goal. The step is stopped at the faces of the net grown by
+        ``radius``, so the body is left a clean radius short of the woodwork.
+        """
+        if self.crosses_mouth(x0, y0, x1, y1):
+            return None
+
+        left, top, right, bottom = self.bounds
+        dx, dy = x1 - x0, y1 - y0
+        across = _slab(x0, dx, left - radius, right + radius)
+        along = _slab(y0, dy, top - radius, bottom + radius)
+        if across is None or along is None:
+            return None
+
+        entry = max(across[0], along[0])
+        if entry > min(across[1], along[1]) or not 0.0 <= entry <= 1.0:
+            return None
+
+        entry_x, entry_y = x0 + dx * entry, y0 + dy * entry
+        if across[0] > along[0]:    # met the mouth end or the back of the net
+            nx, ny = (-1.0, 0.0) if dx > 0 else (1.0, 0.0)
+            # Between the posts the mouth end is not there to be hit; that is
+            # the way in, whether or not this step is long enough to take it.
+            if nx * self.depth_dir < 0 and self.y_start < entry_y < self.y_end:
+                return None
+        else:                       # met a side of it
+            nx, ny = (0.0, -1.0) if dy > 0 else (0.0, 1.0)
+        return entry_x, entry_y, nx, ny
 
     def push_out(self, x, y, radius, open_mouth=True):
         """Move a body clear of the net.
@@ -200,8 +286,15 @@ class Goal:
                 nx, ny)
 
     def deflect(self, puck):
-        """Bounce the puck off the outside of the net. True if it hit."""
-        freed = self.push_out(puck.x, puck.y, puck.radius)
+        """Bounce the puck off the outside of the net. True if it hit.
+
+        The step the puck has just taken is tried first, which catches a puck
+        quick enough to cross the woodwork within one step, and where it came
+        to rest second, which catches one that has merely drifted into it.
+        """
+        freed = self.stops(puck.prev_x, puck.prev_y, puck.x, puck.y, puck.radius)
+        if freed is None:
+            freed = self.push_out(puck.x, puck.y, puck.radius)
         if freed is None:
             return False
 
@@ -220,17 +313,49 @@ GOALS = (Goal('user'), Goal('ai'))
 def settle_puck(body):
     """Put a puck-like body back where the rink allows. True once it is in a net.
 
-    The nets are only turned to once the body is known not to be in one, so a
-    puck across a goal line is still in the net when the match comes to count
-    it. Both the real puck and the path predictions run through here, so a
+    What counts is the step the body has just taken: a net is entered by
+    crossing its line between the posts, and one that has been is held in the
+    netting rather than deflected, so a puck across a goal line is still in the
+    net when the match comes to count it. Anything else that ends up inside a
+    net jumped the woodwork and is turned away from it, which is the only
+    reason a position alone is enough to judge a goal by afterwards.
+
+    Both the real puck and the path predictions run through here, so a
     prediction cannot disagree with what the puck goes on to do.
     """
     bounce_off_boards(body)
-    if any(goal.scored(body) for goal in GOALS):
+    entered = next(
+        (goal for goal in GOALS
+         if goal.crosses_mouth(body.prev_x, body.prev_y, body.x, body.y)),
+        None,
+    )
+    if entered is not None:
+        entered.hold(body)
         return True
     for goal in GOALS:
         goal.deflect(body)
     return False
+
+
+def keep_out_of_nets(body, from_x, from_y):
+    """Stop a body shoved from ``(from_x, from_y)`` short of the woodwork.
+
+    Being pushed clear of a skater moves the puck without it travelling there,
+    so a skater working behind a net would otherwise shove it through the back
+    and score. A shove in across the goal line between the posts is left alone:
+    that is as much a goal as any other. Nothing is reflected either way, since
+    a shove is not a bounce.
+    """
+    for goal in GOALS:
+        if (goal.holds(from_x, from_y)
+                or goal.crosses_mouth(from_x, from_y, body.x, body.y)):
+            continue    # in there already, or on its way in: leave it be
+        stopped = goal.stops(from_x, from_y, body.x, body.y, body.radius)
+        if stopped is None:
+            # A shove that started against the woodwork is no step to test.
+            stopped = goal.push_out(body.x, body.y, body.radius)
+        if stopped is not None:
+            body.x, body.y = stopped[0], stopped[1]
 
 
 def goal_for(team):

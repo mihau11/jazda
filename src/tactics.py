@@ -17,12 +17,13 @@ as the puck carrier and support them, rather than crowding the puck.
 import itertools
 import math
 import random
-import time
 
+import gameclock
 from classes import distance, lane_is_clear, simulate_puck
 from config import (
     AI_AIM_NOISE_RANGE,
     AI_MISTAKE_RANGE,
+    AI_POSITIONING_NOISE,
     AI_REACTION_RANGE,
     AI_SKILL,
     BACKCHECK_DEPTH,
@@ -166,7 +167,8 @@ class TeamBrain:
     # --- difficulty --------------------------------------------------------
     @property
     def skill(self):
-        return getattr(self.settings, 'ai_skill', AI_SKILL)
+        attr = 'skill_blue' if self.team == 'user' else 'skill_red'
+        return getattr(self.settings, attr, AI_SKILL)
 
     def _by_skill(self, at_worst, at_best):
         """Blend a value between its skill-1 and skill-10 ends."""
@@ -187,6 +189,39 @@ class TeamBrain:
     def mistake_chance(self):
         """How often the carrier passes up the best play for the next one."""
         return self._by_skill(*AI_MISTAKE_RANGE)
+
+    # --- the player in the shirt -------------------------------------------
+    @staticmethod
+    def _trait(player, name, base=1.0):
+        """Scale a side-wide number by the acting player's own style.
+
+        Skill is what the *side* is; a trait is what this player does
+        differently within it. A skater with no roster behind it — a shirt
+        nobody has been put in — plays the plain side-wide way.
+        """
+        profile = getattr(player, 'profile', None)
+        return base if profile is None else base * profile.trait(name)
+
+    @staticmethod
+    def _affinity(player, role):
+        """How reluctantly this player would take ``role``: 1.0 is natural."""
+        profile = getattr(player, 'profile', None)
+        if profile is None:
+            return 1.0
+        return profile.affinity(role, getattr(player, 'slot', None))
+
+    def _player_aim_noise(self, player, action):
+        """The side's aiming error, as this player on this play makes it."""
+        profile = getattr(player, 'profile', None)
+        if profile is None:
+            return self.aim_noise
+        return self.aim_noise * profile.aim_factor(action)
+
+    def _player_mistake_chance(self, player):
+        profile = getattr(player, 'profile', None)
+        if profile is None:
+            return self.mistake_chance
+        return min(0.95, self.mistake_chance * profile.decision_factor)
 
     # --- driving the brain -------------------------------------------------
     def reset(self):
@@ -210,7 +245,7 @@ class TeamBrain:
         if not any(player.ai_controlled for player in side):
             return {}
 
-        now = time.time()
+        now = gameclock.now()
         if not self.directives or now >= self._next_decision:
             self._decide(puck, side, opponents, opponent_goalie, now)
             self._next_decision = now + self.reaction_delay
@@ -221,6 +256,26 @@ class TeamBrain:
         self.roles = self._assign_roles(puck, side, opponents, now)
         self.directives = self._orders(puck, side, opponents, opponent_goalie)
         self._space_out(self.directives)
+        self._apply_positioning_noise(self.directives)
+
+    def _apply_positioning_noise(self, directives):
+        """Blur off-puck players' target positions at low skill.
+
+        The chaser must actually reach the puck, so it is left alone. Everyone
+        else gets gaussian noise added to their target — their lane discipline
+        falls apart the lower the skill, which is the most visible sign of a
+        weak side.
+        """
+        if self.skill >= 10:
+            return
+        noise = AI_POSITIONING_NOISE * (1.0 - (self.skill - 1) / 9.0)
+        for directive in directives.values():
+            if directive.role == CHASE:
+                continue
+            tx, ty = directive.target
+            tx += random.gauss(0, noise)
+            ty += random.gauss(0, noise)
+            directive.target = clamp_to_rink(tx, ty)
 
     def _orders(self, puck, side, opponents, opponent_goalie):
         return {
@@ -290,8 +345,10 @@ class TeamBrain:
         touched it for a while does it come down to who is nearest, and then
         only if somebody is genuinely on it.
         """
-        ours_touch = max((p.last_strike_time for p in side), default=0.0)
-        theirs_touch = max((p.last_strike_time for p in opponents), default=0.0)
+        # An empty side and one that has never touched the puck come to the
+        # same thing: infinitely long ago, not at the kick-off of the clock.
+        ours_touch = max((p.last_strike_time for p in side), default=-math.inf)
+        theirs_touch = max((p.last_strike_time for p in opponents), default=-math.inf)
         if now - max(ours_touch, theirs_touch) <= POSSESSION_MEMORY:
             return ATTACK if ours_touch >= theirs_touch else DEFEND
 
@@ -331,7 +388,9 @@ class TeamBrain:
         job every decision and both end up hesitating, so taking it over needs
         both a clear margin and the previous chaser to have had a fair go.
         """
-        costs = {player: intercept(player, puck)[0]
+        # Weighted by how keen each skater is to go: a grinder gets there
+        # first on a tie, a stay-at-home defenceman lets somebody else have it.
+        costs = {player: intercept(player, puck)[0] * self._chase_weight(player)
                  for player in self._eligible_chasers(puck, side)}
         quickest = min(costs, key=costs.get)
 
@@ -342,6 +401,11 @@ class TeamBrain:
                 and costs[quickest] < costs[self._chaser] * (1 - ROLE_SWITCH_MARGIN)):
             self._chaser, self._chaser_since = quickest, now
         return self._chaser
+
+    @staticmethod
+    def _chase_weight(player):
+        profile = getattr(player, 'profile', None)
+        return 1.0 if profile is None else profile.chase_factor
 
     def _assign_roles(self, puck, side, opponents, now):
         """Hand out one role per skater, cheapest player for each job."""
@@ -361,14 +425,18 @@ class TeamBrain:
         # Whoever is deepest stays home. A side that all chases the puck at
         # once is exactly what leaves its own slot wide open. Defending, that
         # same skater has a sharper job: stand in the shooting lane.
-        others.sort(key=lambda p: distance(p.x, p.y, *self.own_goal))
-        roles[others.pop(0)] = BLOCK if self.phase == DEFEND else REAR_GUARD
+        #
+        # Deepest is weighed against whose job it is: a winger standing a
+        # little nearer the net than a defenceman is still not the one who
+        # should be left as the last man back. That is what the positions buy.
+        last_back = BLOCK if self.phase == DEFEND else REAR_GUARD
+        roles[self._take(others, last_back)] = last_back
 
         # A side big enough to spare one plays a pair at the back, the second
         # holding the side the first has left, the way a defence pair does.
         # Below that the extra bodies are worth more up the ice.
         if len(others) >= 3:
-            roles[others.pop(0)] = PARTNER
+            roles[self._take(others, PARTNER)] = PARTNER
 
         if self.phase == DEFEND:
             self._assign_marks(roles, others, puck, opponents)
@@ -376,8 +444,15 @@ class TeamBrain:
 
         # Attacking or chasing a loose puck: the nearest skater gives the
         # carrier a short option, anyone else trails as the safety valve.
+        if not others:
+            return roles
+        # The short outlet goes to the nearest forward, not simply the
+        # nearest body: a defenceman two strides closer is still the one who
+        # should be staying behind the play.
+        ordered = [self._take(others, SUPPORT, puck.x, puck.y)]
         others.sort(key=lambda p: distance(p.x, p.y, puck.x, puck.y))
-        for index, player in enumerate(others):
+        ordered.extend(others)
+        for index, player in enumerate(ordered):
             if index == 0:
                 roles[player] = SUPPORT
                 continue
@@ -387,6 +462,26 @@ class TeamBrain:
             self._trailer_flanks[player] = (
                 0.0 if index == 1 else (1.0 if index % 2 == 0 else -1.0))
         return roles
+
+    def _take(self, others, role, anchor_x=None, anchor_y=None):
+        """Pull the best player for ``role`` out of ``others``.
+
+        Best is nearest to where the role wants somebody, weighed by how
+        natural the job is to them — a defenceman is measured as closer to the
+        last-man-back job than a winger standing the same distance away, and a
+        stay-at-home defenceman is barely in the running for a job up ice at
+        all. Weighting the distance rather than filtering by position keeps
+        the brain's guarantees intact: somebody always fills every role, even
+        a side with nobody suited to it.
+        """
+        if not others:
+            return None
+        if anchor_x is None:
+            anchor_x, anchor_y = self.own_goal
+        pick = min(others, key=lambda p: (distance(p.x, p.y, anchor_x, anchor_y)
+                                          * self._affinity(p, role)))
+        others.remove(pick)
+        return pick
 
     def _assign_marks(self, roles, others, puck, opponents):
         """Pick up opponents, most dangerous first — once you are back.
@@ -403,7 +498,7 @@ class TeamBrain:
         # to take the puck when it is won back, or winning it back achieves
         # nothing but another shift in our own end.
         if len(others) >= 2:
-            roles[others.pop()] = HIGH
+            roles[self._take(others, HIGH, *self.target_goal)] = HIGH
 
         puck_depth = distance(puck.x, puck.y, *self.own_goal)
         carrier = nearest(opponents, puck.x, puck.y)
@@ -454,12 +549,13 @@ class TeamBrain:
             # Take the lane away from the carrier rather than chase their back.
             carrier = nearest(opponents, puck.x, puck.y)
             if carrier is not None:
-                x, y = self._goal_side_of(carrier, PRESSURE_STANDOFF)
+                x, y = self._goal_side_of(
+                    carrier, self._trait(player, 'standoff', PRESSURE_STANDOFF))
 
         action, aim, power = self._puck_decision(
             player, puck, side, opponents, opponent_goalie)
         return Directive(CHASE, clamp_to_rink(x, y), 1.0, action,
-                         self._with_noise(player, aim), power)
+                         self._with_noise(player, aim, action), power)
 
     # --- the slots ---------------------------------------------------------
     def _depth_slot(self, puck, depth, flank=0.0):
@@ -526,7 +622,7 @@ class TeamBrain:
         what being outplayed usually looks like, rather than skating slower.
         """
         options = self._options(carrier, puck, side, opponents, opponent_goalie)
-        if len(options) > 1 and random.random() < self.mistake_chance:
+        if len(options) > 1 and random.random() < self._player_mistake_chance(carrier):
             options.pop(0)
         return options[0]
 
@@ -540,16 +636,23 @@ class TeamBrain:
         """
         options = []
         shot = self._shot_aim(carrier, opponents, opponent_goalie)
-        if shot is not None:
-            options.append(('shoot', shot, 1.0))
-
         forward = self._pass_aim(carrier, side, opponents)
+        plays = []
+        if shot is not None:
+            plays.append((self._trait(carrier, 'shot_bias'),
+                          ('shoot', shot, 1.0)))
         if forward is not None:
-            options.append(('pass', forward, PASS_SPEED_FACTOR))
+            plays.append((self._trait(carrier, 'pass_bias'),
+                          ('pass', forward, PASS_SPEED_FACTOR)))
+        # A shot still outranks a pass all else being equal; a sniper and a
+        # playmaker simply disagree about how equal that is.
+        plays.sort(key=lambda play: play[0])
+        options.extend(play for _, play in plays)
 
         pressure = nearest(opponents, carrier.x, carrier.y)
         checked = (pressure is not None
-                   and distance(pressure.x, pressure.y, carrier.x, carrier.y) <= DUMP_PRESSURE)
+                   and distance(pressure.x, pressure.y, carrier.x, carrier.y)
+                   <= self._trait(carrier, 'dump_pressure', DUMP_PRESSURE))
         if not checked:
             options.append(('carry', self._carry_aim(puck), CARRY_POWER))
             return options
@@ -563,14 +666,16 @@ class TeamBrain:
     def _shot_aim(self, carrier, opponents, goalie):
         """The open part of the net, if a shot from here is worth taking."""
         goal_x, goal_y = self.target_goal
-        if distance(carrier.x, carrier.y, goal_x, goal_y) > SHOT_RANGE:
+        if (distance(carrier.x, carrier.y, goal_x, goal_y)
+                > self._trait(carrier, 'shot_range', SHOT_RANGE)):
             return None
 
         # A shot from a flat angle, or from behind the goal line, is a
-        # giveaway rather than a chance.
+        # giveaway rather than a chance — though a shooter will take one from
+        # further out, and from tighter, than a player who should be passing.
         off_line = abs(math.atan2(goal_y - carrier.y,
                                   (goal_x - carrier.x) * self.attack_dir))
-        if off_line > math.radians(SHOT_ANGLE):
+        if off_line > math.radians(self._trait(carrier, 'shot_angle', SHOT_ANGLE)):
             return None
 
         aim = (goal_x, self._open_goal_y(goalie))
@@ -607,7 +712,7 @@ class TeamBrain:
         goal_x, goal_y = self.target_goal
         blockers = self._pass_blockers(carrier, opponents)
         our_gap = distance(carrier.x, carrier.y, goal_x, goal_y)
-        best, best_gain = None, MIN_PASS_GAIN
+        best, best_gain = None, self._trait(carrier, 'min_pass_gain', MIN_PASS_GAIN)
         for mate in side:
             if mate is carrier:
                 continue
@@ -676,9 +781,15 @@ class TeamBrain:
                              puck.y + math.sin(angle) * CARRY_LOOKAHEAD,
                              SLOT_MARGIN)
 
-    def _with_noise(self, carrier, aim):
-        """Swing an aim point off true by the side's aiming error."""
-        noise = self.aim_noise
+    def _with_noise(self, carrier, aim, action='shoot'):
+        """Swing an aim point off true by this player's aiming error.
+
+        The side's skill sets the scale of it; the carrier's own shooting or
+        passing — and how far into a shift they are — decides what they make
+        of it. A tired fourth-liner misses by more than a fresh sniper from
+        the same spot, which is most of what a roster is for.
+        """
+        noise = self._player_aim_noise(carrier, action)
         if aim is None or noise <= 0:
             return aim
         dx, dy = aim[0] - carrier.x, aim[1] - carrier.y
