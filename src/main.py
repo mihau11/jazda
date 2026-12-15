@@ -2,16 +2,20 @@
 
 import math
 import sys
-import time
+import time  # the loop's own scheduling only; the game keeps gameclock
 
 import pygame
 
+import gameclock
+import hydra
 from classes import AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer
 from config import (
     AI_GOAL_LINE,
     AI_GOAL_POS,
+    AUTO_SUB_THRESHOLDS,
     BLACK,
     BLUE,
+    BETTER,
     BLUE_LINE_INSET,
     BOARDS,
     BOARD_THICKNESS,
@@ -20,17 +24,27 @@ from config import (
     CREASE,
     CREASE_RADIUS,
     DARK_GRAY,
+    DEFAULT_GAME_SPEED,
+    DIM,
     FACE_OFF_SPOT_RADIUS,
     FIXED_STEP,
     FPS_FONT_SIZE,
     FPS_MARGIN,
+    GAME_SPEEDS,
     LINE_SPACING,
     LINE_THICKNESS,
-    MAX_CATCH_UP_TIME,
+    CHANGE_CHECK,
+    CHANGE_DESPERATE,
+    CHANGE_SAFE_DEPTH,
+    MAX_FRAME_WORK,
     MIN_FONT_SIZE,
     NETTING,
     ORANGE,
+    POSITION_LABELS,
+    POSITION_NAMES,
     PUCK_STALL_SPEED,
+    RATING_HEADINGS,
+    RATING_NAMES,
     PUCK_STALL_TIMEOUT,
     RED,
     RENDER_FPS_CAP,
@@ -38,18 +52,32 @@ from config import (
     SCREEN_WIDTH,
     SCALE,
     SETTINGS_SPEC,
+    SPEED_READOUT_SMOOTHING,
+    SPEED_SAMPLE,
     SURROUND,
-    TEXT_MARGIN,
     USER_GOAL_LINE,
+    WORSE,
     USER_GOAL_POS,
     WHITE,
     ZONE_CIRCLE_OFFSET_X,
     ZONE_CIRCLE_OFFSET_Y,
     Settings,
     ZONES,
+    setting_text,
 )
 from rink import GOALS, ice_span
+from roster import Unit, build_roster
+from eventlog import EventLog
+from stats import GameStats
 from tactics import TeamBrain
+from text import (
+    draw_at,
+    draw_block,
+    draw_centered,
+    fit_size,
+    get_font,
+    scaled_font,
+)
 
 # Formation N fields the user plus (N - 2) AI team-mates against (N - 1) AI
 # skaters; formation 1 is goalies only and 6 is a full line each way.
@@ -82,59 +110,16 @@ CONTROLS = (
     "Move: W A S D          Boost: hold SPACE",
     "Shoot: tap I J K L , . U O M      (K aims at the goal)",
     "Face-off: SPACE when the puck turns red",
+    "Pause with P or ESC, then C to change your lines",
 )
 SPECTATOR_CONTROLS = (
     "Nothing to play: both lines are computer-played",
     "Face-offs settle themselves, so there is no draw to win",
+    "LEFT/RIGHT slow the game down or speed it up",
+    "SPACE freezes the play and lets it go again",
     "Pause with P or ESC to tune the game as it runs",
+    "C shows the blue bench: numbers, ratings and roles",
 )
-
-_FONT_CACHE = {}
-_FITTED_SIZES = {}
-
-
-def get_font(size):
-    """Fonts are cached; building them per frame is needless work."""
-    if size not in _FONT_CACHE:
-        _FONT_CACHE[size] = pygame.font.Font(None, size)
-    return _FONT_CACHE[size]
-
-
-def fitted_font(size, text):
-    """Scale a design font size to the window, shrinking it to fit the width."""
-    key = (size, text)
-    if key not in _FITTED_SIZES:
-        font_size = max(MIN_FONT_SIZE, round(size * SCALE))
-        limit = SCREEN_WIDTH * (1 - 2 * TEXT_MARGIN)
-        while font_size > MIN_FONT_SIZE and get_font(font_size).size(text)[0] > limit:
-            font_size -= 1
-        _FITTED_SIZES[key] = font_size
-    return get_font(_FITTED_SIZES[key])
-
-
-def draw_centered(screen, size, text, y, color=ORANGE):
-    """Draw text centred horizontally at y. Returns the height it occupied."""
-    surface = fitted_font(size, text).render(text, True, color)
-    screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, int(y)))
-    return surface.get_height()
-
-
-def draw_block(screen, rows, center, gap=LINE_SPACING):
-    """Draw rows of (size, text, color) as one vertically centred block.
-
-    Blocks are positioned by their centre, given as a fraction of the window
-    height, and stacked by measured text height. A window that is taller than
-    the reference shape then gains margins instead of gaps in odd places.
-    """
-    surfaces = [fitted_font(size, text).render(text, True, color)
-                for size, text, color in rows]
-    total = sum(surface.get_height() for surface in surfaces) * gap
-    y = SCREEN_HEIGHT * center - total / 2
-    for surface in surfaces:
-        screen.blit(surface, (SCREEN_WIDTH // 2 - surface.get_width() // 2, int(y)))
-        y += surface.get_height() * gap
-    return y
-
 
 def draw_fps(screen, fps):
     """Draw the frame rate in the top-left corner.
@@ -142,23 +127,41 @@ def draw_fps(screen, fps):
     Its own font size rather than ``fitted_font``: the text changes every
     frame, and that helper caches a size per string.
     """
-    font = get_font(max(MIN_FONT_SIZE, round(FPS_FONT_SIZE * SCALE)))
+    font = scaled_font(FPS_FONT_SIZE)
     margin = round(FPS_MARGIN * SCALE)
     screen.blit(font.render(f"{fps:.0f} FPS", True, ORANGE), (margin, margin))
 
 
-def draw_rink(screen):
-    """The ice itself: rounded boards, zone lines, circles, creases and nets."""
-    screen.fill(SURROUND)
+def draw_playback(screen, playback):
+    """The observer's readout: top-right, mirroring the frame rate opposite.
+
+    Its own font size rather than ``fitted_font`` for the same reason as the
+    frame rate: the text changes as the speed does, and that helper caches a
+    size per string.
+    """
+    font = scaled_font(FPS_FONT_SIZE)
+    margin = round(FPS_MARGIN * SCALE)
+    surface = font.render(playback.label, True, ORANGE)
+    screen.blit(surface, (SCREEN_WIDTH - margin - surface.get_width(), margin))
+    if playback.frozen:
+        # A still rink and a slow one look alike for the first moment, so the
+        # freeze says so on the ice as well as in the corner.
+        draw_centered(screen, 34, "SPACE resumes - LEFT/RIGHT change speed",
+                      SCREEN_HEIGHT * 0.92, BLACK)
+
+
+_rink_surface = None
+
+
+def _build_rink_surface():
+    """Render the static rink geometry once onto a Surface for fast blitting."""
+    surf = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+    surf.fill(SURROUND)
     ice = pygame.Rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
     corner = int(CORNER_RADIUS)
-    pygame.draw.rect(screen, WHITE, ice, border_radius=corner)
-
+    pygame.draw.rect(surf, WHITE, ice, border_radius=corner)
     for goal in GOALS:
-        _draw_crease(screen, goal)
-
-    # Every line stops where the ice does, so none of them runs over a
-    # rounded corner and out onto the surround.
+        _draw_crease(surf, goal)
     lines = (
         (USER_GOAL_LINE, RED), (AI_GOAL_LINE, RED),
         (BLUE_LINE_INSET, BLUE), (SCREEN_WIDTH - BLUE_LINE_INSET, BLUE),
@@ -166,12 +169,20 @@ def draw_rink(screen):
     )
     for x, color in lines:
         top, bottom = ice_span(x)
-        pygame.draw.line(screen, color, (x, top), (x, bottom), LINE_THICKNESS)
-
-    _draw_face_off_marks(screen)
+        pygame.draw.line(surf, color, (x, top), (x, bottom), LINE_THICKNESS)
+    _draw_face_off_marks(surf)
     for goal in GOALS:
-        _draw_net(screen, goal)
-    pygame.draw.rect(screen, BOARDS, ice, width=BOARD_THICKNESS, border_radius=corner)
+        _draw_net(surf, goal)
+    pygame.draw.rect(surf, BOARDS, ice, width=BOARD_THICKNESS, border_radius=corner)
+    return surf
+
+
+def draw_rink(screen):
+    """The ice itself: blit the pre-rendered static surface."""
+    global _rink_surface
+    if _rink_surface is None:
+        _rink_surface = _build_rink_surface()
+    screen.blit(_rink_surface, (0, 0))
 
 
 def _draw_crease(screen, goal):
@@ -225,28 +236,52 @@ def _draw_net(screen, goal):
 
 
 def build_teams(settings, formation, spectator=False):
-    """Create both line-ups for a formation.
+    """Create both line-ups for a formation, and the squads behind them.
 
     Normally the user takes its side's centre and only its team-mates are
     computer-played. In spectator mode a computer skater takes that centre
     instead and ``None`` comes back in the user's place, so the same formation
     becomes an even bot-versus-bot line-up with nobody on the ice to control.
+
+    The skaters built here are *shirts*: each holds one slot for the whole
+    match, and a line change puts a different roster player in it. See
+    src/roster.py for why they are never swapped out.
     """
-    user_positions = USER_POSITIONS[:max(0, formation - 1)]
+    user_slots = USER_POSITIONS[:max(0, formation - 1)]
+    ai_slots = AI_POSITIONS[:max(0, formation - 1)]
+
     user_player = None if spectator else UserPlayer(settings, ZONES['user']['center'])
     user_mates = [
         AIPlayer(settings, 'user', position)
-        for position in (user_positions if spectator else user_positions[1:])
+        for position in (user_slots if spectator else user_slots[1:])
     ]
-    ai_players = [
-        AIPlayer(settings, 'ai', position)
-        for position in AI_POSITIONS[:max(0, formation - 1)]
-    ]
-    return user_player, user_mates, ai_players
+    ai_players = [AIPlayer(settings, 'ai', position) for position in ai_slots]
+
+    rosters = {'user': build_roster('user', user_slots),
+               'ai': build_roster('ai', ai_slots)}
+    user_side = ([] if user_player is None else [user_player]) + user_mates
+    for side, skaters in (('user', user_side), ('ai', ai_players)):
+        fill_shirts(rosters[side], skaters)
+    return user_player, user_mates, ai_players, rosters
+
+
+def fill_shirts(roster, skaters):
+    """Point every skater at whoever the roster has in its slot.
+
+    Called after a change as well as at the start, and it is the only place
+    the two halves meet: the roster decides who is playing, the skaters on the
+    ice are told whose shirt they are now wearing.
+    """
+    for skater in skaters:
+        profile = roster.profile_for(skater.slot)
+        if profile is not None:
+            skater.profile = profile
 
 
 def resolve_player_overlaps(players):
     """Separate overlapping skaters so nobody stacks up on a team-mate."""
+    if len(players) < 2:
+        return
     for index, first in enumerate(players):
         for second in players[index + 1:]:
             dx = first.x - second.x
@@ -279,14 +314,20 @@ class Match:
     """
 
     def __init__(self, settings, formation, spectator=False):
+        # A new match starts a new clock, so nothing of the last one's timing
+        # is still owed to anybody.
+        gameclock.reset()
         self.settings = settings
         self.spectator = spectator
         self.puck = Puck(settings)
-        self.user_player, self.user_mates, self.ai_players = build_teams(
-            settings, formation, spectator)
+        self.user_player, self.user_mates, self.ai_players, self.rosters = (
+            build_teams(settings, formation, spectator))
         self.user_side = ([] if self.user_player is None else [self.user_player]) + self.user_mates
         self.skaters = self.user_side + self.ai_players
+        self.sides = {'user': self.user_side, 'ai': self.ai_players}
         self.goalies = [Goalkeeper(settings, 'user'), Goalkeeper(settings, 'ai')]
+        for goalie in self.goalies:
+            goalie.profile = self.rosters[goalie.team].goalie
         # One brain per side, each fed its own goal and the one it attacks.
         self.user_brain = TeamBrain(settings, 'user', USER_GOAL_POS, AI_GOAL_POS)
         self.ai_brain = TeamBrain(settings, 'ai', AI_GOAL_POS, USER_GOAL_POS)
@@ -295,6 +336,13 @@ class Match:
         self.user_score = 0
         self.ai_score = 0
         self._stalled_since = None
+        self._next_change_look = 0.0
+        self.game_stats = GameStats()
+        self.event_log = EventLog()
+        self._play_time = 0.0   # seconds of PLAYING state only (stoppages excluded)
+        self._faceoff_pos = None          # (x, y) for next face-off; None = centre
+        self._icing_candidate = None      # team whose shot may result in icing
+        self._icing_message_until = -1.0  # show "ICING" until this game-clock time
 
     @property
     def finished(self):
@@ -307,23 +355,153 @@ class Match:
             self.face_off.press()
 
     def restart_face_off(self):
-        """Re-arm the contest, e.g. after a pause ate the reaction window."""
+        """Re-arm the contest, so a pause never costs the human the draw.
+
+        The match clock stops with the match, so a pause cannot run the delay
+        or the reaction window down by itself. It can still interrupt one
+        mid-window, though, and nobody reacts to a puck they were looking away
+        from: the draw is dealt fresh instead.
+        """
         if self.state == 'FACE_OFF':
             self.face_off.start()
 
     def update(self, keys, scale):
-        step = {
-            'REGROUP': self._update_regroup,
-            'FACE_OFF': self._update_face_off,
-            'PLAYING': self._update_play,
-        }.get(self.state)
-        if step is not None:
-            step(keys, scale)
+        if self.state == 'PLAYING':
+            self._update_play(keys, scale)
+        elif self.state == 'REGROUP':
+            self._update_regroup(keys, scale)
+        elif self.state == 'FACE_OFF':
+            self._update_face_off(keys, scale)
+        else:
+            return
+        self._spend_energy(scale)
+
+    def _consider_change(self):
+        """Look at the bench now and then, rather than on every frame."""
+        now = gameclock.now()
+        if now < self._next_change_look:
+            return
+        self._next_change_look = now + CHANGE_CHECK
+        self._auto_change(on_the_fly=True)
+        self._auto_sub_user_mates(on_the_fly=True)
+
+    def _spend_energy(self, scale):
+        """Wear the skaters on the ice down, and let the bench recover.
+
+        Run in every state, including the stoppages: a shift is a shift, and
+        a side that stood around waiting for a face-off has still been out
+        there. Measured against the match clock like every other delay, so a
+        slowed-down game tires its players at the same rate per shift rather
+        than per second of real time.
+        """
+        seconds = scale * FIXED_STEP
+        for side, skaters in self.sides.items():
+            efforts = {skater.slot: skater.effort for skater in skaters}
+            self.rosters[side].tick(seconds, efforts)
+            for profile in self.rosters[side].on_ice.values():
+                self.game_stats.add_toi(profile, seconds)
+        for goalie in self.goalies:
+            if goalie.profile:
+                self.game_stats.add_toi(goalie.profile, seconds)
+
+    def _snap(self):
+        """Positions of every skater and goalie at this instant.
+
+        Stored with each event so the snapshot viewer can draw the whole ice.
+        Only called at the moments something notable happens, so the cost is
+        proportional to events, not to frames.
+        """
+        positions = [(p.profile, p.team, p.x, p.y)
+                     for p in self.skaters if p.profile]
+        positions += [(g.profile, g.team, g.rect.centerx, g.rect.centery)
+                      for g in self.goalies if g.profile]
+        return positions
+
+    def change_lines(self, side):
+        """Put the roster's current choice of players into the shirts."""
+        fill_shirts(self.rosters[side], self.sides[side])
+
+    def _auto_change(self, on_the_fly=False):
+        """The computer sides roll their own lines when the shift is up.
+
+        Your side is yours: it changes when you say so, from the pause
+        screen. An opponent that never changed would simply skate itself into
+        the ice, which is not an opponent. With nobody playing at all, both
+        sides look after themselves.
+
+        At a stoppage anyone may change. During play they go when the play
+        allows it, which is what a change on the fly is: with the puck down
+        the other end, or at least out of our own zone. A side pinned in its
+        own end for long enough changes anyway, because the alternative is a
+        line that cannot skate.
+        """
+        for side in ('user', 'ai'):
+            if side == 'user' and self.user_player is not None:
+                continue
+            roster = self.rosters[side]
+            if not roster.needs_change(self.settings.shift_length):
+                continue
+            if on_the_fly and not self._change_is_on(roster, side):
+                continue
+            roster.auto_change()
+            self.change_lines(side)
+        # Individual player subs at stoppages (on-the-fly handled separately).
+        if not on_the_fly:
+            self._auto_sub_user_mates(on_the_fly=False)
+
+    def _auto_sub_user_mates(self, on_the_fly=False):
+        """Replace tired AI team-mates with fresher bench players.
+
+        Only acts when the Auto Sub setting is non-zero and skips positions
+        where nobody on the bench is any fresher than whoever is out there.
+        The human's own skater is never touched — only the computer-played
+        team-mates. During play the same safe-zone check that governs line
+        changes applies; at stoppages it is lifted.
+        """
+        threshold = AUTO_SUB_THRESHOLDS[self.settings.auto_sub]
+        if threshold <= 0.0 or not self.user_mates:
+            return
+
+        roster = self.rosters['user']
+        if on_the_fly and not self._change_is_on(roster, 'user'):
+            return
+
+        changed = False
+        for player in self.user_mates:
+            if player.profile is None:
+                continue
+            if player.profile.energy >= threshold:
+                continue
+            # Find the freshest bench player who plays the same position.
+            candidates = [p for p in roster.bench
+                          if p.position == player.slot]
+            if not candidates:
+                continue
+            freshest = max(candidates, key=lambda p: p.energy)
+            if freshest.energy <= player.profile.energy:
+                continue   # bench is no fresher; not worth it
+            roster.assign(player.slot, freshest)
+            changed = True
+
+        if changed:
+            self.change_lines('user')
+
+    def _change_is_on(self, roster, side):
+        """Whether this side can afford to change with the play running."""
+        if min((p.energy for p in roster.on_ice.values()), default=1.0) <= CHANGE_DESPERATE:
+            return True
+        own_goal = USER_GOAL_POS if side == 'user' else AI_GOAL_POS
+        return (math.dist((self.puck.x, self.puck.y), own_goal)
+                > SCREEN_WIDTH * CHANGE_SAFE_DEPTH)
 
     def _restart_play(self):
         """Send everyone back to their zones ahead of a new face-off."""
         self._stalled_since = None
         self.state = 'REGROUP'
+        # A stoppage is when a bench changes, and it happens once here rather
+        # than every frame of the regroup: a side whose whole roster was
+        # spent would otherwise roll its lines over and over.
+        self._auto_change()
         # Nobody is chasing anything during a stoppage, and the read of the ice
         # that ends one play must not be the first read of the next.
         self.user_brain.reset()
@@ -348,7 +526,13 @@ class Match:
         self._sync_velocities(scale)
         self._track_keys(keys)
         if all(home):
-            self.puck.reset()
+            if self._faceoff_pos is not None:
+                self.puck.place(*self._faceoff_pos)
+                self.puck.dx = 0.0
+                self.puck.dy = 0.0
+                self._faceoff_pos = None
+            else:
+                self.puck.reset()
             self.face_off.start()
             self.state = 'FACE_OFF'
 
@@ -389,11 +573,21 @@ class Match:
                    key=lambda player: math.dist((player.x, player.y), goal))
 
     def _update_play(self, keys, scale):
+        self._play_time += FIXED_STEP
+        limit = self.settings.time_limit * 60
+        if limit > 0 and self._play_time >= limit:
+            self._play_time = limit
+            self._stalled_since = None
+            self.state = 'GAME_OVER'
+            return
+        self._consider_change()
         # Each side reads the play once, then its skaters carry out their part.
         user_plan = self.user_brain.plan(
             self.puck, self.user_side, self.ai_players, self.goalies[1])
         ai_plan = self.ai_brain.plan(
             self.puck, self.ai_players, self.user_side, self.goalies[0])
+
+        pre_strike = {p: p.last_strike_time for p in self.skaters}
 
         if self.user_player is not None:
             self.user_player.handle_input(keys, self.puck, AI_GOAL_POS, scale)
@@ -401,6 +595,24 @@ class Match:
             player.update(self.puck, ai_plan[player], scale)
         for player in self.user_mates:
             player.update(self.puck, user_plan[player], scale)
+
+        # Record shots before puck.move alters the velocity set by strike().
+        for player in self.skaters:
+            if player.last_strike_time != pre_strike[player] and player.profile:
+                opp_goal_x = (AI_GOAL_POS[0] if player.team == 'user'
+                               else USER_GOAL_POS[0])
+                is_shot = self.puck.dx * (opp_goal_x - player.x) > 0
+                self.game_stats.record_shot(player.profile, player.team, is_shot)
+                self.event_log.record_strike(
+                    player.profile, player.team,
+                    player.x, player.y,
+                    self.puck.x, self.puck.y, is_shot,
+                    self._snap())
+                # Icing candidate: shot from shooter's own half of the ice.
+                center = SCREEN_WIDTH / 2
+                in_own_half = (player.x < center if player.team == 'user'
+                               else player.x > center)
+                self._icing_candidate = player.team if in_own_half else None
 
         self.puck.move(scale)
         self.puck.bounce()
@@ -411,7 +623,13 @@ class Match:
         resolve_player_overlaps(self.skaters)
         for player in self.skaters:
             player.mark_position()
-            player.collide_with_puck(self.puck)
+            if player.collide_with_puck(self.puck) and player.profile:
+                self._icing_candidate = None
+                self.game_stats.record_touch(player.profile, player.team)
+                self.event_log.record_touch(
+                    player.profile, player.team,
+                    player.x, player.y,
+                    self.puck.x, self.puck.y)
 
         for goalie in self.goalies:
             mates, rivals = (
@@ -419,9 +637,18 @@ class Match:
                 else (self.ai_players, self.user_side)
             )
             goalie.update(self.puck, scale)
-            goalie.check_block(self.puck, mates, rivals)
+            if goalie.check_block(self.puck, mates, rivals) and goalie.profile:
+                self._icing_candidate = None
+                self.game_stats.record_save(goalie.profile, goalie.team)
+                self.event_log.record_save(
+                    goalie.profile, goalie.team,
+                    goalie.rect.centerx, goalie.rect.centery,
+                    self.puck.x, self.puck.y,
+                    self._snap())
 
         if self._check_goal():
+            return
+        if self._check_icing():
             return
         self._check_stall()
 
@@ -430,10 +657,20 @@ class Match:
         scored = next((goal for goal in GOALS if goal.scored(self.puck)), None)
         if scored is None:
             return False
+        scoring_team = 'ai' if scored.team == 'user' else 'user'
         if scored.team == 'user':
             self.ai_score += 1
         else:
             self.user_score += 1
+
+        on_ice = {side: {s.profile for s in skaters if s.profile}
+                  for side, skaters in self.sides.items()}
+        for goalie in self.goalies:
+            if goalie.profile:
+                on_ice[goalie.team].add(goalie.profile)
+        self.game_stats.record_goal(scoring_team, on_ice)
+        self.event_log.record_goal(scoring_team, self.puck.x, self.puck.y,
+                                   self._snap())
 
         if max(self.user_score, self.ai_score) >= self.settings.score_limit:
             self._stalled_since = None
@@ -447,9 +684,40 @@ class Match:
         if self.puck.speed_magnitude() >= PUCK_STALL_SPEED:
             self._stalled_since = None
         elif self._stalled_since is None:
-            self._stalled_since = time.time()
-        elif time.time() - self._stalled_since > PUCK_STALL_TIMEOUT:
+            self._stalled_since = gameclock.now()
+        elif gameclock.now() - self._stalled_since > PUCK_STALL_TIMEOUT:
             self._restart_play()
+
+    def _check_icing(self):
+        """Call icing when an untouched puck shot from behind centre reaches
+        the opponent's goal line. The offending team faces off in their own
+        defensive zone.
+
+        Returns True when icing is called so the caller can bail out early.
+        """
+        if self._icing_candidate is None:
+            return False
+        team = self._icing_candidate
+        if team == 'user' and self.puck.x >= AI_GOAL_LINE:
+            pass
+        elif team == 'ai' and self.puck.x <= USER_GOAL_LINE:
+            pass
+        else:
+            return False
+
+        # Place the next face-off at the defensive-zone dot on the puck's side.
+        self._icing_candidate = None
+        self._icing_message_until = gameclock.now() + 2.5
+        half_y = SCREEN_HEIGHT / 2
+        spot_y = (half_y - ZONE_CIRCLE_OFFSET_Y
+                  if self.puck.y < half_y
+                  else half_y + ZONE_CIRCLE_OFFSET_Y)
+        if team == 'user':
+            self._faceoff_pos = (USER_GOAL_LINE + ZONE_CIRCLE_OFFSET_X, spot_y)
+        else:
+            self._faceoff_pos = (AI_GOAL_LINE - ZONE_CIRCLE_OFFSET_X, spot_y)
+        self._restart_play()
+        return True
 
     def draw(self, screen):
         draw_rink(screen)
@@ -463,9 +731,25 @@ class Match:
         y += draw_centered(
             screen, 74, f"{self.user_score} - {self.ai_score}", y, BLACK
         ) * LINE_SPACING
+
+        limit = self.settings.time_limit * 60
+        if limit > 0:
+            remaining = max(0, limit - self._play_time)
+            t = int(remaining)
+            time_str = f"{t // 60}:{t % 60:02d}"
+            color = RED if remaining < 60 else BLACK
+        else:
+            t = int(self._play_time)
+            time_str = f"{t // 60}:{t % 60:02d}"
+            color = BLACK
+        y += draw_centered(screen, 28, time_str, y, color) * LINE_SPACING
+
         if self.state == 'FACE_OFF' and not self.spectator:
             hint = "NOW!" if self.face_off.armed else "Press SPACE when the puck turns red"
             draw_centered(screen, 32, hint, y, BLACK)
+
+        if gameclock.now() < self._icing_message_until:
+            draw_centered(screen, 38, "ICING", SCREEN_HEIGHT * 0.80, RED)
 
 
 def show_menu(screen, settings):
@@ -473,7 +757,7 @@ def show_menu(screen, settings):
     selected = max(FORMATIONS)
     spectator = False
     while True:
-        for event in pygame.event.get():
+        for event in hydra.events():
             if event.type == pygame.QUIT:
                 return 'QUIT'
             if event.type != pygame.KEYDOWN:
@@ -516,7 +800,7 @@ def show_settings_menu(screen, settings):
     """Edit settings in place. Returns False if the window was closed."""
     selected = 0
     while True:
-        for event in pygame.event.get():
+        for event in hydra.events():
             if event.type == pygame.QUIT:
                 return False
             if event.type != pygame.KEYDOWN:
@@ -535,15 +819,773 @@ def show_settings_menu(screen, settings):
         screen.fill(DARK_GRAY)
         draw_block(screen, [(60, "SETTINGS", ORANGE)], center=0.10)
         draw_block(screen, [
-            (40, f"{label}: {getattr(settings, attribute)}",
+            (40, setting_text(row, settings),
              ORANGE if index == selected else WHITE)
-            for index, (label, attribute, _) in enumerate(SETTINGS_SPEC)
+            for index, row in enumerate(SETTINGS_SPEC)
         ], center=0.50, gap=1.6)
         draw_block(screen, [
             (40, "UP/DOWN select - LEFT/RIGHT adjust", WHITE),
             (40, "ESC return", WHITE),
         ], center=0.90)
         pygame.display.flip()
+
+
+# --- the bench -------------------------------------------------------------
+# The line-change screen, measured as fractions of the window like every
+# other menu. Its rows are the longest lines of text in the game, so the two
+# halves of it are stacked rather than set side by side.
+CHANGE_FONT = 34
+CHANGE_TITLE = 44
+CHANGE_TOP = 0.15
+CHANGE_ROW = 1.25       # multiple of a line's height between rows
+CHANGE_MARGIN = 0.03    # clear of each edge
+CHANGE_BOTTOM = 0.73    # where the list has to stop
+CHANGE_FOOTER = 0.755   # and where what the change would do begins
+ENERGY_CELLS = 5        # blocks in the little energy bar
+# Its own floor, below the menus' MIN_FONT_SIZE. Reaching for it means the
+# rows have already given up their least useful fields and are still too
+# big, which only a very small window manages.
+CHANGE_MIN_FONT = 9
+
+
+def energy_bar(energy):
+    """An energy as a short bar plus its percentage."""
+    filled = int(round(max(0.0, min(1.0, energy)) * ENERGY_CELLS))
+    return f"{'#' * filled}{'.' * (ENERGY_CELLS - filled)} {energy * 100:3.0f}%"
+
+
+def _ice_row(slot, profile, skater, compact=False):
+    """One skater on the ice: who is in the shirt, and what they are doing.
+
+    The last column is the role the team brain is currently giving that
+    skater — the only place in the game that read is visible. The shirt you
+    are playing yourself has none, because the brain reads you as part of
+    the side but never tells you where to go.
+    """
+    label = POSITION_LABELS.get(slot, slot)
+    if profile is None:
+        return f"{label:>3}  -- nobody --"
+    if skater is None:
+        doing = '-'
+    elif not skater.ai_controlled:
+        doing = 'you'
+    else:
+        doing = skater.role or '-'
+    out = '' if profile.position == slot else '!'
+    head = f"{label:>3}{out:1} #{profile.number:<2} "
+    if compact:
+        return f"{head}{profile.name:<9.9} {energy_bar(profile.energy)} {doing}"
+    return (f"{head}{profile.name:<12.12} {profile.style:<11.11} "
+            f"{energy_bar(profile.energy)} {profile.shift_seconds:3.0f}s {doing}")
+
+
+def _unit_row(unit, compact=False):
+    """One line or pair, as a thing you can send out in a single press."""
+    numbers = " ".join(f"#{p.number}" for p in unit.players)
+    if compact:
+        return f"{unit.name:<7} {unit.state:<6} {energy_bar(unit.energy)}"
+    return (f"{unit.name:<7} {numbers:<15.15} {unit.state:<6} "
+            f"{energy_bar(unit.energy)}")
+
+
+def _player_row(profile, compact=False):
+    """One player off the ice, as a thing you can send out in a single press."""
+    head = f"{profile.label:>3}  #{profile.number:<2} "
+    if compact:
+        return f"{head}{profile.name:<9.9} {energy_bar(profile.energy)}"
+    return (f"{head}{profile.name:<12.12} {profile.style:<11.11} "
+            f"{energy_bar(profile.energy)}")
+
+
+def _rated_name(thing):
+    """How a player or a whole unit is named in the comparison."""
+    if hasattr(thing, 'players'):
+        return thing.name
+    return f"#{thing.number} {thing.name}"
+
+
+def _rating_cells(thing):
+    """One row of ratings, as text.
+
+    A player's rating is a whole number out of ten; a unit's is the average
+    of the players in it, so it is shown to a decimal place and is honest
+    about being an average.
+    """
+    whole = not hasattr(thing, 'players')
+    return [f"{thing.rating(name):.0f}" if whole else f"{thing.rating(name):.1f}"
+            for name in RATING_NAMES]
+
+
+def _displaced_name(label, displaced):
+    """What to call the players a unit would come on for.
+
+    Usually they are a line, and saying so is clearer than listing them.
+    After a swap they can be a line and a half, and then the honest answer
+    is that they are simply whoever is out there.
+    """
+    lines = {profile.line for profile in displaced}
+    if len(lines) == 1:
+        return f"{label} {lines.pop() + 1}"
+    return "on ice now"
+
+
+def comparison(roster, option):
+    """The selected change as two rows of ratings: coming on, going off.
+
+    Returns ``(coming_on, going_off)``, each ``(label, name, cells)``, with
+    ``going_off`` ``None`` when nothing is being replaced — an empty place,
+    or something already on the ice. A unit is compared against whoever
+    holds its places at this moment rather than against whichever line was
+    last sent out, so the figures still mean something after a swap has
+    broken a line up.
+    """
+    if option is None:
+        return None, None
+    kind, thing = option
+    if kind == 'unit':
+        if thing.on_ice:
+            return None, None
+        displaced = roster.displaced_by(thing)
+        going_off = (Unit(thing.label, -1, displaced, len(displaced),
+                          _displaced_name(thing.label, displaced))
+                     if displaced else None)
+    else:
+        if roster.is_on_ice(thing):
+            return None, None
+        going_off = roster.replaces(thing)
+    coming_on = ('on', _rated_name(thing), _rating_cells(thing))
+    if going_off is None:
+        return coming_on, None
+    return coming_on, ('off', _rated_name(going_off), _rating_cells(going_off))
+
+
+def change_options(roster):
+    """Everything one press of ENTER could do, in the order it is listed.
+
+    Whole units first, then the players waiting. It is one list so that
+    there is one cursor and one key: whatever is under the cursor is what
+    happens, and nothing has to be selected somewhere else first.
+    """
+    return ([('unit', unit) for unit in roster.units()]
+            + [('player', profile) for profile in roster.bench])
+
+
+def apply_option(roster, option):
+    """Carry out whichever change the cursor is on."""
+    kind, thing = option
+    if kind == 'unit':
+        roster.apply_unit(thing)
+    else:
+        roster.send_on(thing)
+
+
+def option_row(option, compact=False):
+    kind, thing = option
+    return (_unit_row(thing, compact) if kind == 'unit'
+            else _player_row(thing, compact))
+
+
+def option_summary(roster, option):
+    """What pressing ENTER on this would do, in words.
+
+    Said before the press rather than after, which is the whole difference
+    between choosing a change and finding out what you chose.
+    """
+    if option is None:
+        return "nothing to change"
+    kind, thing = option
+    if kind == 'unit':
+        if thing.on_ice:
+            return f"{thing.name} is already out"
+        names = ", ".join(f"#{p.number} {p.name}" for p in thing.players)
+        return f"ENTER sends {thing.name} out: {names}"
+    going_off = roster.replaces(thing)
+    place = POSITION_NAMES.get(thing.position, thing.position)
+    if going_off is thing:
+        return f"#{thing.number} {thing.name} is already out"
+    if going_off is None:
+        return f"ENTER sends #{thing.number} {thing.name} out at {place}"
+    return (f"ENTER sends #{thing.number} {thing.name} out at {place}, "
+            f"for #{going_off.number} {going_off.name}")
+
+
+def show_change_menu(screen, match):
+    """The bench: who is out, who is waiting, and how to change it.
+
+    One list, one cursor, one key. Every row of the lower list is a change
+    you could make — a whole line, a whole pair, or one player — and the
+    line beneath says what ENTER would do before you press it. A change
+    takes effect at once: the shirt on the ice stays where it is and a
+    different player steps into it.
+    """
+    roster = match.rosters['user']
+    picked = 0
+    while True:
+        options = change_options(roster)
+        picked = min(picked, max(0, len(options) - 1))
+
+        for event in hydra.events():
+            if event.type == pygame.QUIT:
+                return False
+            if event.type != pygame.KEYDOWN:
+                continue
+            if event.key in (pygame.K_ESCAPE, pygame.K_c):
+                return True
+            if event.key == pygame.K_UP:
+                picked -= 1
+            elif event.key == pygame.K_DOWN:
+                picked += 1
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                if options:
+                    apply_option(roster, options[picked])
+                    match.change_lines('user')
+            if options:
+                picked %= len(options)
+
+        _draw_change_menu(screen, match, roster, options, picked)
+        pygame.display.flip()
+
+
+def _draw_change_menu(screen, match, roster, options, picked):
+    screen.fill(DARK_GRAY)
+    draw_block(screen, [(CHANGE_TITLE, "LINE CHANGE", ORANGE)], center=0.06)
+
+    left = SCREEN_WIDTH * CHANGE_MARGIN
+    room = SCREEN_WIDTH * (1 - 2 * CHANGE_MARGIN)
+    by_slot = {skater.slot: skater for skater in match.sides['user']}
+    chosen = options[picked] if options else None
+
+    def rows_at(compact):
+        ice = [_ice_row(slot, roster.profile_for(slot), by_slot.get(slot), compact)
+               for slot in roster.ice_order()]
+        return ice, [option_row(option, compact) for option in options]
+
+    # Shrunk to fit like every other block of text, and if the full rows
+    # will only fit at a size below what the menus consider legible, they
+    # give up their least useful fields instead — less to read beats too
+    # small to read.
+    headings = ("ON THE ICE   five play: a forward line and a defence pair",
+                "CHANGE A WHOLE LINE OR PAIR", "OR SEND ONE PLAYER OUT")
+    ice_rows, option_rows = rows_at(False)
+    # Three headings and a row for everything else, all of which has to fit
+    # between the title and the footer.
+    lines = len(ice_rows) + len(option_rows) + len(headings)
+    span = SCREEN_HEIGHT * (CHANGE_BOTTOM - CHANGE_TOP)
+    size = _change_size(ice_rows + option_rows + list(headings), room, span, lines)
+    if size < MIN_FONT_SIZE:
+        ice_rows, option_rows = rows_at(True)
+        headings = ("ON THE ICE", "LINES AND PAIRS", "PLAYERS")
+        size = _change_size(ice_rows + option_rows + list(headings),
+                            room, span, lines)
+    font = get_font(size)
+    step = min(font.get_height() * CHANGE_ROW, span / max(lines, 1))
+
+    y = SCREEN_HEIGHT * CHANGE_TOP
+    draw_at(screen, font, " " + headings[0], left, y, ORANGE)
+    y += step
+    for row in ice_rows or [" nobody"]:
+        draw_at(screen, font, " " + row, left, y, WHITE)
+        y += step
+
+    # The one list the cursor runs down, under two headings that say what
+    # each half of it does. A row for something already on the ice is drawn
+    # dim: it is there to tell you so, not to be picked.
+    units = sum(1 for kind, _ in options if kind == 'unit')
+    draw_at(screen, font, " " + headings[1], left, y, ORANGE)
+    y += step
+    for index, row in enumerate(option_rows or [" nobody"]):
+        if index == units:
+            draw_at(screen, font, " " + headings[2], left, y, ORANGE)
+            y += step
+        lit = bool(option_rows) and index == picked
+        if lit:
+            color = ORANGE
+        elif index < len(options) and _already_out(roster, options[index]):
+            color = DIM
+        else:
+            color = WHITE
+        draw_at(screen, font, ('>' if lit else ' ') + row, left, y, color)
+        y += step
+
+    y = SCREEN_HEIGHT * CHANGE_FOOTER
+    draw_at(screen, font, " " + option_summary(roster, chosen), left, y, ORANGE)
+    _draw_comparison(screen, font, left, y + step, step,
+                     *comparison(roster, chosen))
+    draw_block(screen, [
+        (CHANGE_FONT, "UP/DOWN choose - ENTER change - ESC back", WHITE),
+    ], center=0.96)
+
+
+def _draw_comparison(screen, font, left, y, step, coming_on, going_off):
+    """The two rows of ratings, in columns, with what the change costs.
+
+    The incoming row is coloured against the outgoing one — green for a
+    rating the change gains, red for one it gives up — which is the whole
+    point of putting the two next to each other.
+    """
+    if coming_on is None:
+        return
+    rows = [row for row in (coming_on, going_off) if row is not None]
+    names = max(font.size(f" {label} {name}")[0] for label, name, _ in rows)
+    gap = font.size("  ")[0]
+    widths = [max(font.size(head)[0],
+                  *(font.size(row[2][index])[0] for row in rows))
+              for index, head in enumerate(RATING_HEADINGS)]
+
+    def columns():
+        x = left + names + gap
+        for width in widths:
+            yield x, width
+            x += width + gap
+
+    for (x, width), head in zip(columns(), RATING_HEADINGS):
+        draw_at(screen, font, head, x + width / 2, y, DIM, center=True)
+
+    for row_index, (label, name, cells) in enumerate(rows):
+        y += step
+        lit = row_index == 0
+        draw_at(screen, font, f" {label} {name}", left, y, WHITE if lit else DIM)
+        for index, ((x, width), cell) in enumerate(zip(columns(), cells)):
+            color = DIM
+            if lit:
+                color = WHITE if going_off is None else _verdict(
+                    cell, going_off[2][index])
+            draw_at(screen, font, cell, x + width / 2, y, color, center=True)
+
+
+def _verdict(mine, theirs):
+    """Green if this rating is the better of the two, red if the worse."""
+    if float(mine) > float(theirs):
+        return BETTER
+    if float(mine) < float(theirs):
+        return WORSE
+    return WHITE
+
+
+def _already_out(roster, option):
+    """Whether this row is describing something that is on the ice now."""
+    kind, thing = option
+    return thing.on_ice if kind == 'unit' else roster.is_on_ice(thing)
+
+
+def _change_size(rows, room, span, lines):
+    """A font size for the change screen that fits it both ways.
+
+    Wide rows are shrunk by width as everything else is; a long enough
+    squad then has to be shrunk again by height, since a window is only so
+    tall and this is the screen that fills it.
+    """
+    size = fit_size(CHANGE_FONT, rows, room, CHANGE_MIN_FONT)
+    # Binary-search the height constraint rather than stepping down one by one.
+    lo, hi = CHANGE_MIN_FONT, size
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if get_font(mid).get_height() * lines <= span:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+# --- stats panel -----------------------------------------------------------
+STATS_FONT = 28
+STATS_TITLE = 44
+STATS_TOP = 0.13
+STATS_BOTTOM = 0.91
+STATS_MARGIN = 0.025
+STATS_ROW = 1.25
+STATS_MIN_FONT = 9
+
+# Each column: (header, cell-getter, right-align?)
+_STAT_COLS = (
+    ('POS',  lambda p, s: p.label,                                        False),
+    ('#',    lambda p, s: f"#{p.number}",                                 True),
+    ('Name', lambda p, s: p.name[:12],                                    False),
+    ('TOI',  lambda p, s: _fmt_toi(s.toi),                               True),
+    ('G',    lambda p, s: str(s.goals),                                   True),
+    ('A',    lambda p, s: str(s.assists),                                 True),
+    ('PTS',  lambda p, s: str(s.points),                                  True),
+    ('+/-',  lambda p, s: (f"{s.plus_minus:+d}" if s.plus_minus else "0"), True),
+    ('SOG',  lambda p, s: str(s.shots),                                   True),
+    ('SV',   lambda p, s: str(s.saves),                                   True),
+)
+
+
+def _fmt_toi(seconds):
+    m = int(seconds) // 60
+    s = int(seconds) % 60
+    return f"{m}:{s:02d}"
+
+
+def _col_layout(font, all_rows):
+    """Pixel width for each column and the inter-column gap."""
+    gap = font.size("  ")[0]
+    widths = []
+    for hdr, getter, _ in _STAT_COLS:
+        cells = [hdr] + ([getter(p, s) for p, s in all_rows] if all_rows else [])
+        widths.append(max(font.size(c)[0] for c in cells))
+    return widths, gap
+
+
+def _draw_col_headers(screen, font, widths, gap, left, y):
+    x = left
+    for (hdr, _, right), w in zip(_STAT_COLS, widths):
+        tx = x + w - font.size(hdr)[0] if right else x
+        draw_at(screen, font, hdr, tx, y, DIM)
+        x += w + gap
+
+
+def _draw_stat_row(screen, font, widths, gap, left, y, profile, stat, color=WHITE):
+    x = left
+    for (_, getter, right), w in zip(_STAT_COLS, widths):
+        cell = getter(profile, stat)
+        tx = x + w - font.size(cell)[0] if right else x
+        draw_at(screen, font, cell, tx, y, color)
+        x += w + gap
+
+
+def _draw_stats_panel(screen, match):
+    draw_block(screen, [(STATS_TITLE, "PLAYER STATS", ORANGE)], center=0.06)
+
+    user_rows, ai_rows = match.game_stats.by_team(
+        match.rosters['user'], match.rosters['ai'])
+    all_rows = user_rows + ai_rows
+
+    if not all_rows:
+        draw_centered(screen, 30, "No stats recorded yet",
+                      SCREEN_HEIGHT * 0.5, WHITE)
+        draw_block(screen, [(STATS_FONT, "ESC or T to close", WHITE)],
+                   center=0.95)
+        return
+
+    left = SCREEN_WIDTH * STATS_MARGIN
+    room = SCREEN_WIDTH * (1 - 2 * STATS_MARGIN)
+    span = SCREEN_HEIGHT * (STATS_BOTTOM - STATS_TOP)
+    # 2 section headings + 2 column-header rows + player rows
+    total_lines = 2 + 2 + len(all_rows)
+
+    # Binary-search for the largest font where the table fits both dimensions.
+    lo, hi = STATS_MIN_FONT, STATS_FONT
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        font = get_font(mid)
+        widths, gap = _col_layout(font, all_rows)
+        table_w = sum(widths) + gap * (len(widths) - 1)
+        if table_w <= room and font.get_height() * total_lines <= span:
+            lo = mid
+        else:
+            hi = mid - 1
+    font = get_font(lo)
+    widths, gap = _col_layout(font, all_rows)
+
+    step = min(font.get_height() * STATS_ROW, span / max(total_lines, 1))
+    y = SCREEN_HEIGHT * STATS_TOP
+    team_user = "BLUE TEAM" if match.spectator else "YOUR TEAM"
+    team_ai   = "RED TEAM"  if match.spectator else "OPPONENT"
+
+    draw_at(screen, font, team_user, left, y, ORANGE)
+    y += step
+    if user_rows:
+        _draw_col_headers(screen, font, widths, gap, left, y)
+        y += step
+        for profile, stat in user_rows:
+            _draw_stat_row(screen, font, widths, gap, left, y, profile, stat)
+            y += step
+    else:
+        draw_at(screen, font, "nobody", left, y, DIM)
+        y += step * 2
+
+    draw_at(screen, font, team_ai, left, y, ORANGE)
+    y += step
+    if ai_rows:
+        _draw_col_headers(screen, font, widths, gap, left, y)
+        y += step
+        for profile, stat in ai_rows:
+            _draw_stat_row(screen, font, widths, gap, left, y, profile, stat)
+            y += step
+    else:
+        draw_at(screen, font, "nobody", left, y, DIM)
+
+    draw_block(screen, [(STATS_FONT, "ESC or T to close", WHITE)], center=0.96)
+
+
+def show_stats_panel(screen, match):
+    """Full-screen stats table. Returns False if the window was closed."""
+    while True:
+        for event in hydra.events():
+            if event.type == pygame.QUIT:
+                return False
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_ESCAPE, pygame.K_t,
+                                 pygame.K_RETURN, pygame.K_KP_ENTER):
+                    return True
+        screen.fill(DARK_GRAY)
+        _draw_stats_panel(screen, match)
+        pygame.display.flip()
+
+
+# --- event log panel -------------------------------------------------------
+_EV_KINDS = {
+    'shot':     ('SHOT',  ORANGE),
+    'pass':     ('PASS',  WHITE),
+    'turnover': ('TURN',  RED),
+    'blocked':  ('BLCK',  BLUE),
+    'save':     ('SAVE',  BLUE),
+    'goal':     ('GOAL',  ORANGE),
+}
+_EV_FONT   = 20
+_EV_TITLE  = 44
+_EV_TOP    = 0.13
+_EV_BOTTOM = 0.92
+_EV_MARGIN = 0.025
+_EV_ROW    = 1.3
+
+
+def _ev_line(ev):
+    """One line of text describing a game event."""
+    t = int(ev.clock)
+    clock = f"{t // 60}:{t % 60:02d}"
+    label, _ = _EV_KINDS.get(ev.kind, (ev.kind[:4].upper(), WHITE))
+    team = "BLU" if ev.team == 'user' else "RED"
+    actor = f"#{ev.actor.number} {ev.actor.name[:11]}" if ev.actor else "---"
+    pos = f"({ev.ax},{ev.ay})"
+    line = f"{clock}  {label:<4}  {team}  {actor:<14} {pos:<12}"
+    if ev.receiver is not None:
+        recv = f"#{ev.receiver.number} {ev.receiver.name[:11]}"
+        rpos = f"({ev.rx},{ev.ry})"
+        line += f"→  {recv:<14} {rpos}"
+    return line
+
+
+def show_event_log(screen, match):
+    """Scrollable, selectable event log. Returns False if the window was closed."""
+    events = list(reversed(match.event_log.events))   # newest first
+    cursor = 0   # highlighted row (index into events)
+    scroll = 0   # first visible row
+
+    while True:
+        for ev in hydra.events():
+            if ev.type == pygame.QUIT:
+                return False
+            if ev.type != pygame.KEYDOWN:
+                continue
+            if ev.key in (pygame.K_ESCAPE, pygame.K_e):
+                return True
+            if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and events:
+                result = show_event_snapshot(screen, match, events, cursor)
+                if result is False:
+                    return False
+                cursor = result
+            if ev.key == pygame.K_UP:
+                cursor = max(0, cursor - 1)
+            elif ev.key == pygame.K_DOWN:
+                cursor = min(max(0, len(events) - 1), cursor + 1)
+            elif ev.key == pygame.K_PAGEUP:
+                cursor = max(0, cursor - 10)
+            elif ev.key == pygame.K_PAGEDOWN:
+                cursor = min(max(0, len(events) - 1), cursor + 10)
+
+        screen.fill(DARK_GRAY)
+        draw_block(screen, [(_EV_TITLE, "EVENT LOG", ORANGE)], center=0.06)
+
+        if not events:
+            draw_centered(screen, 30, "No events recorded yet",
+                          SCREEN_HEIGHT * 0.5, WHITE)
+        else:
+            font = get_font(_EV_FONT)
+            step = font.get_height() * _EV_ROW
+            left = SCREEN_WIDTH * _EV_MARGIN
+            top = SCREEN_HEIGHT * _EV_TOP
+            bottom = SCREEN_HEIGHT * _EV_BOTTOM
+            visible = max(1, int((bottom - top) / step))
+
+            # Keep cursor in the viewport.
+            if cursor < scroll:
+                scroll = cursor
+            elif cursor >= scroll + visible:
+                scroll = cursor - visible + 1
+
+            y = top
+            for idx, game_ev in enumerate(events[scroll:scroll + visible]):
+                row_idx = scroll + idx
+                _, base_color = _EV_KINDS.get(game_ev.kind, (None, WHITE))
+                selected = row_idx == cursor
+                color = ORANGE if selected else base_color
+                prefix = '>' if selected else ' '
+                draw_at(screen, font, prefix + _ev_line(game_ev), left, y, color)
+                y += step
+
+            total = len(events)
+            shown_to = min(scroll + visible, total)
+            draw_centered(screen, 20,
+                          f"showing {scroll + 1}–{shown_to} of {total}",
+                          bottom + (SCREEN_HEIGHT - bottom) * 0.3, DIM)
+
+        draw_block(screen, [(_EV_FONT,
+                             "UP/DOWN/PgUp/PgDn  ENTER view on ice  ESC or E close",
+                             WHITE)], center=0.97)
+        pygame.display.flip()
+
+
+# --- event snapshot (positions on the rink) --------------------------------
+
+def _draw_arrow(screen, color, x1, y1, x2, y2, width=3, head=14):
+    """Solid arrow from (x1,y1) to (x2,y2) with a filled triangle head."""
+    pygame.draw.line(screen, color, (int(x1), int(y1)), (int(x2), int(y2)), width)
+    angle = math.atan2(y2 - y1, x2 - x1)
+    tip = (int(x2), int(y2))
+    left_pt = (int(x2 - head * math.cos(angle - math.pi / 6)),
+               int(y2 - head * math.sin(angle - math.pi / 6)))
+    right_pt = (int(x2 - head * math.cos(angle + math.pi / 6)),
+                int(y2 - head * math.sin(angle + math.pi / 6)))
+    pygame.draw.polygon(screen, color, [tip, left_pt, right_pt])
+
+
+def _draw_snapshot_marker(screen, x, y, radius, circle_color, number, label,
+                           label_above=True):
+    """Filled circle with jersey number and a name tag above or below."""
+    ix, iy = int(x), int(y)
+    pygame.draw.circle(screen, circle_color, (ix, iy), radius)
+    pygame.draw.circle(screen, WHITE, (ix, iy), radius, 2)   # thin outline
+
+    num_font = get_font(max(10, radius - 2))
+    num_surf = num_font.render(str(number), True, WHITE)
+    screen.blit(num_surf, (ix - num_surf.get_width() // 2,
+                           iy - num_surf.get_height() // 2))
+
+    tag_font = get_font(16)
+    tag_surf = tag_font.render(label, True, WHITE)
+    tw, th = tag_surf.get_size()
+    pad = 3
+    tx = ix - tw // 2
+    ty = (iy - radius - th - pad * 2 - 4) if label_above else (iy + radius + 4)
+    pygame.draw.rect(screen, DARK_GRAY, (tx - pad, ty - pad, tw + pad * 2, th + pad * 2))
+    screen.blit(tag_surf, (tx, ty))
+
+
+def _draw_event_snapshot(screen, match, ev):
+    """Render the rink with every player's position at the moment of the event."""
+    draw_rink(screen)
+
+    puck_r = match.settings.puck_radius
+    player_r = match.settings.player_radius
+
+    actor_color = BLUE if ev.team == 'user' else RED
+    recv_color  = (RED if ev.team == 'user' else BLUE) \
+                  if ev.kind in ('turnover', 'blocked') else actor_color
+
+    actor_id = id(ev.actor) if ev.actor else None
+    recv_id  = id(ev.receiver) if ev.receiver else None
+
+    # Background players (everyone not directly involved in this event).
+    num_font = get_font(max(10, player_r - 2))
+    for profile, team, x, y in ev.positions:
+        pid = id(profile)
+        if pid == actor_id or pid == recv_id:
+            continue
+        color = BLUE if team == 'user' else RED
+        ix, iy = int(x), int(y)
+        pygame.draw.circle(screen, color, (ix, iy), player_r)
+        num_surf = num_font.render(str(profile.number), True, WHITE)
+        screen.blit(num_surf, (ix - num_surf.get_width() // 2,
+                               iy - num_surf.get_height() // 2))
+
+    # Arrow behind the highlighted markers.
+    if ev.receiver is not None:
+        _draw_arrow(screen, ORANGE, ev.ax, ev.ay, ev.rx, ev.ry)
+    elif ev.kind == 'shot':
+        gx, gy = AI_GOAL_POS if ev.team == 'user' else USER_GOAL_POS
+        dist = math.hypot(gx - ev.ax, gy - ev.ay)
+        if dist > 0:
+            arrow_len = min(220, dist)
+            _draw_arrow(screen, ORANGE,
+                        ev.ax, ev.ay,
+                        ev.ax + (gx - ev.ax) / dist * arrow_len,
+                        ev.ay + (gy - ev.ay) / dist * arrow_len)
+
+    # Puck.
+    if math.hypot(ev.puck_x - ev.ax, ev.puck_y - ev.ay) > player_r:
+        pygame.draw.circle(screen, BLACK, (ev.puck_x, ev.puck_y), puck_r)
+
+    # Highlighted markers for the directly involved players.
+    if ev.receiver is not None and ev.rx is not None:
+        _draw_snapshot_marker(screen, ev.rx, ev.ry, player_r, recv_color,
+                               ev.receiver.number, ev.receiver.name,
+                               label_above=False)
+    if ev.actor is not None:
+        _draw_snapshot_marker(screen, ev.ax, ev.ay, player_r, actor_color,
+                               ev.actor.number, ev.actor.name,
+                               label_above=True)
+
+    # Info bar (hint text is drawn by the caller on top of this).
+    info_font = get_font(20)
+    info_surf = info_font.render(_ev_line(ev), True, ORANGE)
+    bar_h = info_surf.get_height() + 14
+    pygame.draw.rect(screen, DARK_GRAY, (0, SCREEN_HEIGHT - bar_h, SCREEN_WIDTH, bar_h))
+    screen.blit(info_surf, (8, SCREEN_HEIGHT - bar_h + 7))
+
+
+def show_event_snapshot(screen, match, events, start):
+    """Display one event's rink snapshot with LEFT/RIGHT navigation.
+
+    Returns the index the user was on when they left, or False if the window
+    was closed. The caller uses the returned index to keep the log cursor in sync.
+    """
+    idx = start
+    while True:
+        for ui_ev in hydra.events():
+            if ui_ev.type == pygame.QUIT:
+                return False
+            if ui_ev.type == pygame.KEYDOWN:
+                if ui_ev.key in (pygame.K_ESCAPE, pygame.K_RETURN,
+                                 pygame.K_KP_ENTER, pygame.K_e):
+                    return idx
+                if ui_ev.key in (pygame.K_LEFT, pygame.K_UP):
+                    idx = max(0, idx - 1)
+                elif ui_ev.key in (pygame.K_RIGHT, pygame.K_DOWN):
+                    idx = min(len(events) - 1, idx + 1)
+        _draw_event_snapshot(screen, match, events[idx])
+        # Navigation hint replaces "ESC / ENTER  back to log"
+        info_font = get_font(20)
+        hint = f"◄ ► navigate ({idx + 1}/{len(events)})   ESC / ENTER  back"
+        hint_surf = info_font.render(hint, True, WHITE)
+        bar_h = hint_surf.get_height() + 14
+        screen.blit(hint_surf, (SCREEN_WIDTH - hint_surf.get_width() - 8,
+                                SCREEN_HEIGHT - bar_h + 7))
+        pygame.display.flip()
+
+
+def _game_over_highlights(match):
+    """Up to three standout-player lines shown on the game-over screen."""
+    user_rows, ai_rows = match.game_stats.by_team(
+        match.rosters['user'], match.rosters['ai'])
+    if not user_rows and not ai_rows:
+        return []
+    user_ids = {id(p) for p, _ in user_rows}
+    tagged = [(p, s, 'BLU' if id(p) in user_ids else 'RED')
+              for p, s in user_rows + ai_rows]
+    lines = []
+
+    scorer_p = None
+    scorers = [t for t in tagged if t[1].points > 0]
+    if scorers:
+        p, s, team = max(scorers, key=lambda t: (t[1].points, t[1].goals))
+        lines.append(f"Top scorer  {team} #{p.number} {p.name}  "
+                     f"{s.goals}G {s.assists}A")
+        scorer_p = p
+
+    goalies = [t for t in tagged if t[1].saves > 0]
+    if goalies:
+        p, s, team = max(goalies, key=lambda t: t[1].saves)
+        lines.append(f"Best goalie  {team} #{p.number} {p.name}  {s.saves} SV")
+
+    shooters = [t for t in tagged if t[1].shots > 0]
+    if shooters:
+        p, s, team = max(shooters, key=lambda t: t[1].shots)
+        if p is not scorer_p:
+            lines.append(f"Most shots  {team} #{p.number} {p.name}  {s.shots} SOG")
+
+    return lines[:3]
 
 
 def draw_overlay(screen, alpha):
@@ -559,36 +1601,150 @@ def draw_pause_overlay(screen, spectator=False):
         (40, line, WHITE)
         for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
     ], center=0.50, gap=1.5)
-    draw_block(screen, [(40, "P resume - S settings - M menu", ORANGE)], center=0.82)
+    draw_block(screen, [
+        (40, "P resume - C lines - S settings - T stats - E log - M menu", ORANGE),
+    ], center=0.82)
 
 
 def draw_game_over_overlay(screen, match):
     draw_overlay(screen, 215)
-    if match.spectator:
-        # Nobody's win to claim, so the sides are named by the colour on the ice.
+    if match.user_score == match.ai_score:
+        winner = "DRAW"
+    elif match.spectator:
         winner = "BLUE WINS" if match.user_score > match.ai_score else "RED WINS"
     else:
         winner = "YOU WIN" if match.user_score > match.ai_score else "AI WINS"
     draw_block(screen, [
         (110, winner, ORANGE),
         (45, f"Final score {match.user_score} - {match.ai_score}", ORANGE),
-    ], center=0.42, gap=1.4)
-    draw_block(screen, [(45, "ENTER for the menu - ESC to quit", ORANGE)], center=0.75)
+    ], center=0.28, gap=1.4)
+    highlights = _game_over_highlights(match)
+    if highlights:
+        draw_block(screen, [(28, line, WHITE) for line in highlights],
+                   center=0.55, gap=1.5)
+    draw_block(screen, [(45, "ENTER for the menu - T stats - E log - ESC to quit", ORANGE)],
+               center=0.82)
+
+
+class Playback:
+    """How fast an observed match runs, and whether it is running at all.
+
+    Speed is a multiplier on the real time the loop hands the simulation, not
+    a change to any of the numbers in it: a half-speed game is the same game
+    watched for twice as long, and a frozen one is simply handed no time.
+    """
+
+    def __init__(self):
+        self.index = GAME_SPEEDS.index(DEFAULT_GAME_SPEED)
+        self.frozen = False
+        self.actual = None   # speed the machine is managing, smoothed
+        self._ran = 0.0      # play run, and real time spent on it, since the
+        self._over = 0.0     # last reading was taken
+
+    @property
+    def multiplier(self):
+        """The speed set, whether or not play is frozen at the moment."""
+        return GAME_SPEEDS[self.index]
+
+    @property
+    def speed(self):
+        """Simulation seconds bought by a real second: none while frozen."""
+        return 0.0 if self.frozen else self.multiplier
+
+    @property
+    def falling_behind(self):
+        """True when the machine cannot run the game as fast as it is asked.
+
+        The ladder goes far past what any machine can step through, which is
+        the point: the speed is a request, and this is how the loop answers.
+        """
+        return self.actual is not None and self.actual < self.multiplier * 0.85
+
+    @property
+    def label(self):
+        # Frozen still shows the speed, since it can be set before resuming.
+        rate = f"{self.multiplier:g}x"
+        if self.frozen:
+            return f"PAUSED {rate}"
+        if self.falling_behind:
+            return f"{rate} (running {self.actual:.3g}x)"
+        return rate
+
+    @property
+    def _window(self):
+        """How much real time one reading is taken over.
+
+        At least SPEED_SAMPLE, and always long enough that several steps are
+        due in it: at a hundredth speed a step falls only every second and a
+        half, and a window shorter than that would read a game running
+        perfectly well as one running at nothing at all.
+        """
+        return max(SPEED_SAMPLE, 4 * FIXED_STEP / self.multiplier)
+
+    def measure(self, ran, elapsed):
+        """Take in ``ran`` seconds of play run in ``elapsed`` of real time.
+
+        Readings are accumulated rather than taken frame by frame: most frames
+        of a fast loop run no step at all, and one frame is no evidence.
+        """
+        if self.frozen or elapsed <= 0.0:
+            return
+        self._ran += ran
+        self._over += elapsed
+        if self._over < self._window:
+            return
+        rate = self._ran / self._over
+        self.actual = (rate if self.actual is None else
+                       self.actual + (rate - self.actual) * SPEED_READOUT_SMOOTHING)
+        self._ran = self._over = 0.0
+
+    def slower(self):
+        self._set(self.index - 1)
+
+    def faster(self):
+        self._set(self.index + 1)
+
+    def _set(self, index):
+        index = max(0, min(len(GAME_SPEEDS) - 1, index))
+        if index != self.index:
+            # What the machine managed at the old speed says nothing about the
+            # new one, so the readout starts again rather than carrying it.
+            self.index = index
+            self.actual = None
+            self._ran = self._over = 0.0
+
+    def toggle_freeze(self):
+        """Freeze play, or let it go again from exactly where it stood."""
+        self.frozen = not self.frozen
 
 
 def advance(match, keys, owed):
     """Run whole fixed steps out of ``owed`` seconds; return what is left over.
 
-    One step per reference frame of elapsed time. Stepping the simulation
-    rather than stretching a single update by the frame time is what keeps the
-    game running at the same speed whatever the frame rate is, and keeps every
-    step small enough that the puck cannot tunnel through a player. The
-    remainder is carried into the next frame, so no time is lost or invented.
+    One step per reference frame of simulation time owed. Stepping the
+    simulation rather than stretching a single update by the frame time is
+    what keeps the game running at the same speed whatever the frame rate is,
+    and keeps every step small enough that the puck cannot tunnel through a
+    player. The remainder is carried into the next frame, so none of the time
+    the loop does run is lost or invented.
+
+    What the loop cannot do is run more play than there is time to run it in.
+    A frame gives the simulation ``MAX_FRAME_WORK`` of real time — the one
+    place in this file that reads a real clock, because it is scheduling the
+    loop rather than timing the game — and drops whatever is still owed when
+    that runs out. A window drag, a breakpoint and a speed beyond the
+    machine's reach are then all the same thing, handled the same way: the
+    window keeps answering, and the match runs as fast as it can be run.
     """
-    owed = min(owed, MAX_CATCH_UP_TIME)
+    deadline = time.perf_counter() + MAX_FRAME_WORK
     while owed >= FIXED_STEP:
+        # The match clock is the simulation's own: it moves a step at a time,
+        # here, and nowhere else. Everything timed in the game is timed by it.
+        gameclock.tick(FIXED_STEP)
         match.update(keys, 1.0)
         owed -= FIXED_STEP
+        if time.perf_counter() >= deadline:
+            return 0.0
     return owed
 
 
@@ -596,13 +1752,16 @@ def game_loop(screen, settings, formation, spectator=False):
     """Play one match. Returns 'QUIT' or 'MENU'."""
     clock = pygame.time.Clock()
     match = Match(settings, formation, spectator)
+    # Only the observer gets to run the clock: there is nobody on the ice to
+    # play the game out of time with.
+    playback = Playback() if spectator else None
     paused = False
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
     while True:
         frame_time = clock.tick(RENDER_FPS_CAP) / 1000.0
 
-        for event in pygame.event.get():
+        for event in hydra.events():
             if event.type == pygame.QUIT:
                 return 'QUIT'
             if event.type != pygame.KEYDOWN:
@@ -613,6 +1772,12 @@ def game_loop(screen, settings, formation, spectator=False):
                     return 'MENU'
                 if event.key in (pygame.K_ESCAPE, pygame.K_q):
                     return 'QUIT'
+                if event.key == pygame.K_t:
+                    if not show_stats_panel(screen, match):
+                        return 'QUIT'
+                if event.key == pygame.K_e:
+                    if not show_event_log(screen, match):
+                        return 'QUIT'
             elif event.key in (pygame.K_p, pygame.K_ESCAPE):
                 paused = not paused
                 if not paused:
@@ -622,6 +1787,24 @@ def game_loop(screen, settings, formation, spectator=False):
             elif paused and event.key == pygame.K_s:
                 if not show_settings_menu(screen, settings):
                     return 'QUIT'
+            elif paused and event.key == pygame.K_c:
+                if not show_change_menu(screen, match):
+                    return 'QUIT'
+            elif paused and event.key == pygame.K_t:
+                if not show_stats_panel(screen, match):
+                    return 'QUIT'
+            elif paused and event.key == pygame.K_e:
+                if not show_event_log(screen, match):
+                    return 'QUIT'
+            elif playback is not None and not paused:
+                # An observer has no skater to steer, so the keys that would
+                # play the match run it instead.
+                if event.key == pygame.K_LEFT:
+                    playback.slower()
+                elif event.key == pygame.K_RIGHT:
+                    playback.faster()
+                elif event.key == pygame.K_SPACE:
+                    playback.toggle_freeze()
             elif not paused and event.key == pygame.K_SPACE:
                 match.press_face_off()
 
@@ -629,7 +1812,14 @@ def game_loop(screen, settings, formation, spectator=False):
             # A pause owes the simulation nothing; resuming must not fast-forward.
             owed = 0.0
         else:
-            owed = advance(match, pygame.key.get_pressed(), owed + frame_time)
+            # A frozen observer buys no simulation time, so the match stands
+            # still while the loop keeps drawing it.
+            speed = 1.0 if playback is None else playback.speed
+            ran = gameclock.now()
+            owed = advance(match, pygame.key.get_pressed(),
+                           owed + frame_time * speed)
+            if playback is not None:
+                playback.measure(gameclock.now() - ran, frame_time)
 
         # The world first, overlays on top, a single flip per frame.
         match.draw(screen)
@@ -637,15 +1827,20 @@ def game_loop(screen, settings, formation, spectator=False):
             draw_game_over_overlay(screen, match)
         elif paused:
             draw_pause_overlay(screen, spectator)
+        elif playback is not None:
+            draw_playback(screen, playback)
         # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())
         pygame.display.flip()
 
 
 def main():
+    # Before pygame.init(), so SDL leaves Alt+F4 to the game (see hydra).
+    hydra.arm()
     pygame.init()
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-    pygame.display.set_caption("Hockey Pong")
+    pygame.display.set_caption(hydra.caption("Hockey Pong"))
+    hydra.place()  # a clone sits beside its parent, not behind it
 
     settings = Settings()
     try:

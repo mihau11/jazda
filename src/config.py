@@ -8,8 +8,8 @@ settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 120
-SCREEN_HEIGHT = 80
+SCREEN_WIDTH = 300
+SCREEN_HEIGHT = 200
 
 # Length of a simulation step, and the unit every speed below is written in.
 # This is *not* a frame-rate limit: raising it shrinks the step, so the same
@@ -19,10 +19,34 @@ REFERENCE_FPS = 60
 FIXED_STEP = 1.0 / REFERENCE_FPS
 # Frames per second the display is limited to; 0 draws as fast as it can.
 RENDER_FPS_CAP = 0
-# The most real time one frame will catch up on. A window drag or a breakpoint
-# can leave an arbitrarily large gap, and replaying all of it would stall the
-# loop for longer still, so whatever is left over is dropped.
-MAX_CATCH_UP_TIME = 0.25
+# Speeds an observed match can be watched at, as multiples of real time, and
+# the one it starts on. Only the observer gets them: a played match runs at one
+# speed because the person on the ice is playing it in real time.
+#
+# The ladder is logarithmic — a 1-2-5 decade — because speed is perceived as a
+# ratio: 0.01 to 0.02 is the same change to the eye as 1000 to 2000, and a
+# linear ladder across this range would be all fast end. Nothing in the
+# simulation cares how far it runs: the step is always FIXED_STEP, so the
+# physics at 2137x is the physics at 1x, run more often. What the top of the
+# ladder asks for is simply more than a machine can do (see MAX_FRAME_WORK) —
+# the game then runs as fast as it can and the readout says how fast that is.
+GAME_SPEEDS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0,
+               50.0, 100.0, 200.0, 500.0, 1000.0, 2137.0)
+DEFAULT_GAME_SPEED = 1.0
+# How much real time one frame will spend stepping the simulation before it
+# gives up and draws what it has. This is what keeps the window answering a
+# key press while the game is running flat out, and it stands in for a cap on
+# the time a frame may catch up on: a window drag, a breakpoint or a speed the
+# machine cannot manage all come to the same thing — more play owed than there
+# is time to run — and the rest is dropped rather than stalling the loop.
+MAX_FRAME_WORK = 0.05
+# How the speed readout is taken: play run against real time elapsed, over a
+# window of at least this long, then smoothed by this share of the gap per
+# window. A single frame is no sample at all — at a high frame rate most
+# frames run no step and the odd one runs several — and the cost of a step
+# swings about with the play, so an unsmoothed reading is unreadable.
+SPEED_SAMPLE = 0.25
+SPEED_READOUT_SMOOTHING = 0.4
 
 # --- Scaling ---------------------------------------------------------------
 # Every length below is written for a reference window this tall and scaled to
@@ -58,6 +82,9 @@ BLACK = (0, 0, 0)
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
 DARK_GRAY = (64, 64, 64)
+DIM = (145, 150, 160)        # a menu line that is there to read, not to pick
+BETTER = (120, 215, 130)     # a rating the change gains
+WORSE = (235, 110, 110)      # a rating it gives up
 ORANGE = (255, 165, 0)
 SURROUND = (105, 115, 130)   # off the ice, outside the boards
 BOARDS = (35, 40, 55)
@@ -178,12 +205,148 @@ DUMP_DEPTH = SCREEN_WIDTH * 0.12  # how far short of the end wall a dump lands
 OUTLET_RANGE = SCREEN_WIDTH * 0.5   # how far up ice a goalie looks for a pass
 OUTLET_MIN_RANGE = scale_px(120)    # closer than this and a clearance is wasted
 # Skill drives how the AI thinks rather than how fast it skates: the delay
-# between decisions (it plays off a stale read of the ice in between) and the
-# aiming error on its passes and shots. Both are given for skill 1 and 10.
+# between decisions (it plays off a stale read of the ice in between), the
+# aiming error on passes and shots, the chance of picking a suboptimal play,
+# and the precision with which off-puck skaters hold their lanes. All given
+# for skill 1 (worst) and skill 10 (best).
 AI_SKILL = 7
-AI_REACTION_RANGE = (0.35, 0.05)     # seconds between decisions
-AI_AIM_NOISE_RANGE = (0.30, 0.02)    # radians of aiming error
-AI_MISTAKE_RANGE = (0.40, 0.0)       # chance of passing up the best play
+AI_REACTION_RANGE = (2.00, 0.03)     # seconds between decisions
+AI_AIM_NOISE_RANGE = (1.50, 0.01)    # radians of aiming error (std dev)
+AI_MISTAKE_RANGE = (0.85, 0.00)      # chance of passing up the best play
+# How far off their ideal position off-puck skaters can wander at skill 1.
+AI_POSITIONING_NOISE = SCREEN_HEIGHT * 0.18
+# Goalie positional noise at skill 1 (vertical only; goal height ≈ 20% of rink).
+AI_GOALIE_NOISE = SCREEN_HEIGHT * 0.08
+
+# --- Roster ----------------------------------------------------------------
+# A side is no longer the handful of skaters the formation spawns: it is a
+# squad, most of it waiting on the bench. Five play, the rest rest. See
+# src/roster.py, which turns the numbers below into players.
+#
+# The skaters on the ice are fixed *slots*. A change re-points a slot at a
+# different roster player rather than swapping the object, because the team
+# brains key their decisions on skater identity (src/tactics.py) — see the
+# note on Roster.assign.
+FORWARD_LINES = 4        # forward lines a side carries
+DEFENCE_PAIRS = 3        # defence pairs a side carries
+JERSEY_RANGE = (1, 98)   # numbers drawn from, unique within a side
+
+# Finnish surnames, about twice as many as two full squads need, so a match
+# can draw every player a name of their own.
+SURNAMES = (
+    'Korhonen', 'Virtanen', 'Mäkinen', 'Nieminen', 'Mäkelä', 'Hämäläinen',
+    'Laine', 'Heikkinen', 'Koskinen', 'Järvinen', 'Lehtonen', 'Lehtinen',
+    'Saarinen', 'Salminen', 'Heinonen', 'Niemi', 'Heikkilä', 'Kinnunen',
+    'Salonen', 'Turunen', 'Salo', 'Laitinen', 'Tuominen', 'Rantanen',
+    'Karjalainen', 'Jokinen', 'Mattila', 'Savolainen', 'Lahtinen', 'Ahonen',
+    'Ojala', 'Leppänen', 'Kallio', 'Väisänen', 'Hiltunen', 'Manninen',
+    'Koivisto', 'Hirvonen', 'Lehto', 'Pitkänen', 'Aalto', 'Toivonen',
+    'Peltonen', 'Kettunen', 'Rissanen', 'Räsänen', 'Nurmi', 'Halonen',
+    'Oksanen', 'Immonen', 'Partanen', 'Holopainen', 'Kauppinen', 'Pulkkinen',
+)
+
+# Ratings run 1 to 10 and are written here as (at rating 1, at rating 10),
+# blended the same way AI Skill is. A rating is what the player is; the
+# numbers below are what it is worth.
+RATING_RANGE = (1, 10)
+# The ratings in the order they are shown, and the headings they are shown
+# under. src/roster.py rolls them; the line-change screen lines them up.
+RATING_NAMES = ('skating', 'shooting', 'passing', 'defence', 'stamina')
+RATING_HEADINGS = ('SKA', 'SHO', 'PAS', 'DEF', 'STA')
+RATING_SPEED_RANGE = (0.86, 1.14)    # multiplier on the side's skating speed
+RATING_AIM_RANGE = (1.70, 0.45)      # multiplier on the side's aiming error
+RATING_DECISION_RANGE = (1.60, 0.45)  # multiplier on its chance of a mistake
+RATING_CHASE_RANGE = (1.30, 0.78)    # multiplier on the cost of going for the puck
+RATING_MEAN = 5.5                    # the rating a middle-of-the-roster player has
+RATING_SPREAD = 2.2                  # how far a player strays from its own mean
+# First-liners really are better: a player's own mean is lifted by this much
+# per line it is up the depth chart.
+LINE_QUALITY_STEP = 1.1
+
+# --- Fatigue ---------------------------------------------------------------
+# Energy runs 1 (fresh) to 0 (spent) and is measured against the match clock,
+# so it slows down and speeds up with the game like every other delay.
+# Tuned around SHIFT_LENGTH: a skater working flat out for a full shift
+# comes off at a little under half, and a line sitting out two of them is
+# fresh again by the time it is back.
+ENERGY_DRAIN = 0.004          # per second on the ice, standing still
+ENERGY_SKATING_DRAIN = 0.009  # per second more, at a full sprint
+ENERGY_RECOVERY = 0.008       # per second on the bench
+# What a spent skater is worth, against a fresh one.
+TIRED_SPEED_FACTOR = 0.76
+TIRED_AIM_FACTOR = 1.70
+TIRED_DECISION_FACTOR = 1.55
+# Stamina stretches or shortens a shift: (at rating 1, at rating 10).
+RATING_STAMINA_RANGE = (1.45, 0.65)
+SHIFT_LENGTH = 45            # seconds a computer side aims to keep a line out
+TIRED_ENOUGH = 0.45          # energy below which a side changes early
+# A change is made on the fly when the play allows it. Looking every frame
+# would be wasted work, and a side pinned in its own end has to be allowed to
+# change eventually or it simply skates itself into the ice.
+CHANGE_CHECK = 1.0           # seconds between a bench's looks at the play
+CHANGE_SAFE_DEPTH = 0.45     # share of the rink the puck must be away from us
+CHANGE_DESPERATE = 0.15      # energy at which a side changes wherever the puck is
+
+# --- Playing styles --------------------------------------------------------
+# A style is a set of multipliers on the tuning constants above, so a style
+# says what a player does differently rather than adding a second brain.
+# Anything a style leaves out it does the ordinary way.
+STYLES = {
+    'two_way': {},
+    'sniper': {
+        'shot_range': 1.30, 'shot_angle': 1.25, 'shot_bias': 0.75,
+        'min_pass_gain': 1.35,
+    },
+    'playmaker': {
+        'min_pass_gain': 0.55, 'pass_bias': 0.70, 'aim_pass': 0.80,
+        'shot_range': 0.90,
+    },
+    'grinder': {
+        'chase': 0.80, 'standoff': 0.65, 'dump_pressure': 1.35,
+        'aim_shot': 1.20, 'min_pass_gain': 1.15,
+    },
+    'offensive_d': {'chase': 0.95, 'shot_range': 1.15},
+    'stay_home_d': {'chase': 1.20, 'shot_range': 0.70, 'standoff': 1.15},
+}
+# Which styles each position draws from, and how often.
+STYLE_WEIGHTS = {
+    'forward': (('two_way', 4), ('sniper', 3), ('playmaker', 3), ('grinder', 3)),
+    'defence': (('stay_home_d', 4), ('offensive_d', 3), ('two_way', 3)),
+}
+
+# How much a role wants a forward or a defenceman in it, as a multiplier on
+# the distance that decides who fills it: 1.0 is the natural fit and anything
+# higher is a stretch. This is what makes the positions mean something —
+# before it, the deepest skater took the rear guard whoever they were.
+# (forward weight, defence weight)
+ROLE_AFFINITY = {
+    'rear_guard': (1.75, 1.0),
+    'partner': (1.75, 1.0),
+    'block': (1.55, 1.0),
+    'high': (1.0, 2.20),
+    'support': (1.0, 1.90),
+}
+# Styles bend their position's affinity: a defenceman who joins the rush is
+# half as reluctant to go high, one who never does will not go at all.
+STYLE_AFFINITY = {
+    'offensive_d': {'high': 0.45, 'support': 0.45},
+    'stay_home_d': {'high': 2.50, 'support': 2.50, 'rear_guard': 0.85,
+                    'block': 0.85},
+}
+# Playing somebody out of their position costs them a little.
+OUT_OF_POSITION_PENALTY = 1.20
+
+# --- Jersey numbers --------------------------------------------------------
+# Written on the body, so the number is sized by the body rather than by the
+# window: as large as fits the square inside the circle, which is about 0.71
+# of its width. It is not scaled with scale_px like the lengths above,
+# because the thing it has to fit is already a scaled length.
+JERSEY_BOX = 0.68        # share of a skater's width the number may fill
+GOALIE_JERSEY_BOX = 0.9  # a goalie is a rectangle, so nearly all of it
+JERSEY_MIN_FONT = 8      # its own floor, below the menus' MIN_FONT_SIZE
+# A skater is about nine pixels across at the default window, so at that
+# size the number is at this floor and legible only just. It reads properly
+# from a larger window, or a larger Player Radius in the settings.
 
 # --- Positions -------------------------------------------------------------
 # Where each position lines up for a face-off, as (x, y, width, height). A full
@@ -212,24 +375,104 @@ ZONES = {
     'ai': _side_zones(forward_x=0, defence_x=_HALF),
 }
 
+# Short labels for the positions, and which half of the roster each belongs
+# to. The kind is what the line-up and the role affinities are built on.
+POSITION_LABELS = {
+    'goalie': 'G',
+    'center': 'C',
+    'left_wing': 'LW',
+    'right_wing': 'RW',
+    'left_defense': 'LD',
+    'right_defense': 'RD',
+}
+# The same positions spelled out, for the places a sentence names one.
+POSITION_NAMES = {
+    'goalie': 'goal',
+    'center': 'centre',
+    'left_wing': 'left wing',
+    'right_wing': 'right wing',
+    'left_defense': 'left defence',
+    'right_defense': 'right defence',
+}
+DEFENCE_POSITIONS = frozenset(('left_defense', 'right_defense'))
+# The order a line-up is read in, down the sheet: the forwards across, then
+# the pair. Every list of players in the game is sorted by it, so a position
+# is always found in the same place.
+POSITION_ORDER = ('center', 'left_wing', 'right_wing',
+                  'left_defense', 'right_defense')
+
+
+def position_kind(position):
+    """``'defence'`` for the two blue-liners, ``'forward'`` for the rest."""
+    return 'defence' if position in DEFENCE_POSITIONS else 'forward'
+
+
+def position_rank(position):
+    """Where a position sorts. Anything unknown goes last, in its own order."""
+    try:
+        return POSITION_ORDER.index(position)
+    except ValueError:
+        return len(POSITION_ORDER)
+
 # --- Customizable settings -------------------------------------------------
-# (label, attribute, (minimum, maximum)). The length-based ranges scale with
-# the window like their defaults do, otherwise the menu would clamp a scaled
-# default straight back to an unscaled bound. Score limit is a count, not a
-# length, so it stays put.
+# (label, attribute, (minimum, maximum)) and optionally a formatter for the
+# value, since the menu steps every setting by one whole number but not every
+# setting reads as one. The length-based ranges scale with the window like
+# their defaults do, otherwise the menu would clamp a scaled default straight
+# back to an unscaled bound. Counts stay put.
+def _on_off(value):
+    return "On" if value else "Off"
+
+
+def _seconds(value):
+    return f"{value}s"
+
+
+# Energy thresholds for each Auto Sub level (index = setting value).
+# A tired player below the threshold is replaced by the freshest bench option
+# at the same position, when one with more energy is available.
+AUTO_SUB_THRESHOLDS = (0.0, 0.30, 0.45, 0.60)
+_AUTO_SUB_LABELS = ("Off", "Low (30%)", "Medium (45%)", "High (60%)")
+
+
+def _auto_sub_label(value):
+    return _AUTO_SUB_LABELS[max(0, min(len(_AUTO_SUB_LABELS) - 1, value))]
+
+
+# Time limit in whole minutes; 0 = no limit (stopwatch counts up instead).
+TIME_LIMIT = 0
+
+
+def _time_limit_label(value):
+    return "Off" if value == 0 else f"{value} min"
+
+
 SETTINGS_SPEC = (
     ("Puck Speed", 'puck_speed', (scale_int(5), scale_int(20))),
     ("Puck Radius", 'puck_radius', (scale_int(5), scale_int(20))),
     ("Player Radius", 'player_radius', (scale_int(10), scale_int(40))),
     ("Goalkeeper Height", 'goalkeeper_height', (scale_int(30), scale_int(100))),
     ("User Speed", 'user_speed', (scale_int(3), scale_int(15))),
-    # Every computer skater, both sides and both goalies, reads this one.
+    # The base every computer skater reads, both sides and both goalies alike.
+    # Each skater's own skating rating spreads them a little either side of it.
     ("AI Speed", 'ai_speed', (scale_int(2), scale_int(12))),
-    ("AI Skill", 'ai_skill', (1, 10)),
+    ("Blue Skill", 'skill_blue', (1, 10)),
+    ("Red Skill", 'skill_red', (1, 10)),
+    ("Shift Length", 'shift_length', (15, 120), _seconds),
+    ("Auto Sub", 'auto_sub', (0, 3), _auto_sub_label),
+    ("Time Limit", 'time_limit', (0, 20), _time_limit_label),
+    ("Jersey Numbers", 'show_numbers', (0, 1), _on_off),
     ("Score Limit", 'score_limit', (1, 20)),
 )
 
-SETTINGS_RANGES = {attribute: bounds for _, attribute, bounds in SETTINGS_SPEC}
+SETTINGS_RANGES = {row[1]: row[2] for row in SETTINGS_SPEC}
+
+
+def setting_text(row, settings):
+    """One settings-menu line: its label and its value, however that reads."""
+    label, attribute, _ = row[:3]
+    render = row[3] if len(row) > 3 else str
+    return f"{label}: {render(getattr(settings, attribute))}"
 
 
 class Settings:
@@ -247,8 +490,18 @@ class Settings:
         self.goalkeeper_height = GOALKEEPER_HEIGHT
         self.user_speed = PLAYER_SPEED
         self.ai_speed = AI_SPEED
-        self.ai_skill = AI_SKILL
+        self.skill_blue = AI_SKILL
+        self.skill_red = AI_SKILL
+        self.shift_length = SHIFT_LENGTH
+        self.auto_sub = 0
+        self.time_limit = TIME_LIMIT
+        self.show_numbers = 1
         self.score_limit = SCORE_LIMIT
+
+    @property
+    def max_speed(self):
+        """Largest skating speed in use; the denominator for effort calculations."""
+        return max(self.ai_speed, self.user_speed, 1e-6)
 
     def adjust(self, attribute, delta):
         """Nudge a setting by ``delta``, clamped to its allowed range."""

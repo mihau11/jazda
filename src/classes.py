@@ -7,11 +7,14 @@ independent of the frame rate.
 
 import math
 import random
-import time
 
 import pygame
 
+import gameclock
 from config import (
+    AI_GOALIE_NOISE,
+    AI_REACTION_RANGE,
+    AI_SKILL,
     ARRIVAL_TOLERANCE,
     BLACK,
     BLUE,
@@ -25,6 +28,9 @@ from config import (
     GOAL_Y_END,
     GOAL_Y_START,
     HOME_OFFSET,
+    GOALIE_JERSEY_BOX,
+    JERSEY_BOX,
+    JERSEY_MIN_FONT,
     OUTLET_MIN_RANGE,
     OUTLET_RANGE,
     PASS_LANE_WIDTH,
@@ -41,9 +47,11 @@ from config import (
     STRIKE_COOLDOWN,
     STRIKE_DISTANCE,
     STRIKE_SPEED_VARIATION,
+    WHITE,
     ZONES,
 )
-from rink import GOALS, confine, goal_for, settle_puck
+from rink import GOALS, confine, goal_for, keep_out_of_nets, settle_puck
+from text import boxed_font, draw_at
 
 
 def home_spot(zone, team):
@@ -94,10 +102,11 @@ class _PuckGhost:
     prediction cannot drift away from what will actually happen.
     """
 
-    __slots__ = ('x', 'y', 'dx', 'dy', 'radius')
+    __slots__ = ('x', 'y', 'dx', 'dy', 'radius', 'prev_x', 'prev_y')
 
     def __init__(self, puck):
         self.x, self.y = puck.x, puck.y
+        self.prev_x, self.prev_y = puck.x, puck.y
         self.dx, self.dy = puck.dx, puck.dy
         self.radius = puck.radius
 
@@ -113,6 +122,7 @@ def simulate_puck(puck, steps):
     """
     ghost = _PuckGhost(puck)
     for frame in range(1, steps + 1):
+        ghost.prev_x, ghost.prev_y = ghost.x, ghost.y
         ghost.x += ghost.dx
         ghost.y += ghost.dy
         ghost.dx *= PUCK_FRICTION
@@ -128,8 +138,10 @@ class Puck:
     def __init__(self, settings, x=None, y=None):
         self.settings = settings
         self.color = BLACK
-        self.x = SCREEN_WIDTH // 2 if x is None else x
-        self.y = SCREEN_HEIGHT // 2 if y is None else y
+        # `place` also sets the step the puck remembers taking, which the nets
+        # are handed to test rather than only where the puck ended up.
+        self.place(SCREEN_WIDTH // 2 if x is None else x,
+                   SCREEN_HEIGHT // 2 if y is None else y)
         self.dx = 0.0
         self.dy = 0.0
         self.launch()
@@ -160,7 +172,17 @@ class Puck:
         self.dx = speed * math.cos(angle)
         self.dy = speed * math.sin(angle)
 
+    def place(self, x, y):
+        """Put the puck somewhere without it having travelled there.
+
+        The step it remembers comes along, so nothing reads a jump across the
+        rink as a shot that went through a net on the way.
+        """
+        self.x = self.prev_x = x
+        self.y = self.prev_y = y
+
     def move(self, scale):
+        self.prev_x, self.prev_y = self.x, self.y
         self.x += self.dx * scale
         self.y += self.dy * scale
 
@@ -174,8 +196,7 @@ class Puck:
         return settle_puck(self)
 
     def reset(self):
-        self.x = SCREEN_WIDTH // 2
-        self.y = SCREEN_HEIGHT // 2
+        self.place(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2)
         self.dx = 0.0
         self.dy = 0.0
         self.color = BLACK
@@ -186,6 +207,7 @@ class Puck:
 
 class Player:
     zone = None  # subclasses that play a position override this
+    slot = None  # the position on the ice this body holds, for a whole match
     # Whether a team brain gives this player its orders. The human is part of
     # the side its brain reasons about, but is never told where to go.
     ai_controlled = False
@@ -193,10 +215,17 @@ class Player:
     def __init__(self, settings, team, x, y, color):
         self.settings = settings
         self.team = team
+        # The roster player currently in this shirt. A line change re-points
+        # it; the object itself stays put for the match, because the team
+        # brains key their decisions on skater identity. See src/roster.py.
+        self.profile = None
         self.x = x
         self.y = y
         self.color = color
-        self.last_strike_time = 0.0
+        # No strike yet, and none infinitely long ago either: the cooldown is
+        # measured against a clock that starts at zero with the match, so a
+        # zero here would put every skater on cooldown for the opening face-off.
+        self.last_strike_time = -math.inf
         # Per-reference-frame velocity, used for momentum transfer to the puck.
         self.vx = 0.0
         self.vy = 0.0
@@ -216,7 +245,7 @@ class Player:
         return STRIKE_DISTANCE + self.radius
 
     def can_strike(self):
-        return time.time() - self.last_strike_time > STRIKE_COOLDOWN
+        return gameclock.now() - self.last_strike_time > STRIKE_COOLDOWN
 
     def strike(self, puck, dx, dy):
         """Send the puck along (dx, dy) if it is in reach and off cooldown."""
@@ -228,7 +257,7 @@ class Player:
         speed_multiplier = 1.0 + random.uniform(-STRIKE_SPEED_VARIATION, STRIKE_SPEED_VARIATION)
         puck.dx = dx * speed_multiplier
         puck.dy = dy * speed_multiplier
-        self.last_strike_time = time.time()
+        self.last_strike_time = gameclock.now()
         return True
 
     def strike_toward(self, puck, x, y, speed_factor=1.0):
@@ -285,7 +314,7 @@ class Player:
 
         Skipped briefly after a strike so a player never blocks its own shot.
         """
-        if time.time() - self.last_strike_time < CONTACT_GRACE:
+        if gameclock.now() - self.last_strike_time < CONTACT_GRACE:
             return False
 
         dx = puck.x - self.x
@@ -302,8 +331,12 @@ class Player:
             nx, ny = dx / dist, dy / dist
 
         # Push the puck out of the body, then reflect it if it was closing in.
+        shoved_from = (puck.x, puck.y)
         puck.x = self.x + nx * min_dist
         puck.y = self.y + ny * min_dist
+        # A skater working behind a net must not be able to shove the puck
+        # through the back of it, which would count as a goal.
+        keep_out_of_nets(puck, *shoved_from)
 
         approach = puck.dx * nx + puck.dy * ny
         if approach < 0:
@@ -317,8 +350,46 @@ class Player:
             puck.dy += push * PLAYER_PUSH_FACTOR * ny
         return True
 
+    # --- the player in the shirt ------------------------------------------
+    @property
+    def speed_factor(self):
+        """What the roster player in this shirt is worth, fatigue included.
+
+        An unfilled shirt is simply an average skater, so nothing has to care
+        whether a roster exists.
+        """
+        return 1.0 if self.profile is None else self.profile.speed_factor
+
+    @property
+    def effort(self):
+        """How hard this skater is working, 0 standing to 1 flat out.
+
+        Read off the distance actually covered rather than off what the
+        skater was told to do: a player held up against the boards is not
+        spending a shift's worth of energy getting nowhere.
+        """
+        pace = self.settings.max_speed
+        return min(1.0, math.hypot(self.vx, self.vy) / pace)
+
     def draw(self, screen):
         pygame.draw.circle(screen, self.color, (int(self.x), int(self.y)), self.radius)
+        # A circle only has its inscribed square to write in.
+        box = self.radius * 2 * JERSEY_BOX
+        self.draw_number(screen, self.x, self.y, box, box)
+
+    def draw_number(self, screen, x, y, width, height):
+        """The jersey number, written on the body it belongs to.
+
+        Sized to the body rather than to the window: as large as will fit
+        the box the caller says it has, down to a floor below which a
+        number stops being one. White, since both shirts are dark enough to
+        read it against.
+        """
+        if self.profile is None or not self.settings.show_numbers:
+            return
+        number = str(self.profile.number)
+        font = boxed_font(number, width, height, JERSEY_MIN_FONT)
+        draw_at(screen, font, number, x, y, WHITE, center=True, middle=True)
 
 
 class UserPlayer(Player):
@@ -331,15 +402,21 @@ class UserPlayer(Player):
         pygame.K_k,
     )
 
-    def __init__(self, settings, zone):
+    def __init__(self, settings, zone, slot='center'):
         super().__init__(settings, 'user', *home_spot(zone, 'user'), BLUE)
         self.zone = zone
-        self.position = 'center'
+        self.slot = slot
+        self.position = slot
         self._held_shoot_keys = frozenset()
 
     @property
     def speed(self):
-        return self.settings.user_speed
+        """Your own speed, as the player you are currently out there.
+
+        A line change puts you in somebody else's skates, and a long shift
+        wears them down, so the shirt you are wearing is worth something.
+        """
+        return self.settings.user_speed * self.speed_factor
 
     def handle_input(self, keys, puck, opponent_goal, scale):
         boosting = keys[pygame.K_SPACE]
@@ -428,6 +505,7 @@ class AIPlayer(Player):
 
     def __init__(self, settings, team, position):
         self.position = position
+        self.slot = position
         self.zone = ZONES[team][position]
         super().__init__(settings, team, *home_spot(self.zone, team),
                          BLUE if team == 'user' else RED)
@@ -435,13 +513,16 @@ class AIPlayer(Player):
 
     @property
     def speed(self):
-        """Every computer skater skates at the same speed, both sides alike.
+        """The one AI speed, spread a little by who is in the shirt.
 
-        Reading it off the team would make the human's team-mates as quick as
-        the human, and the two settings do not always round to the same number,
-        so one line would simply be faster than the other.
+        The base is read off the team rather than off the human: the two
+        settings do not always round to the same number, and reading the
+        human's would make its line-mates quicker than the opposition's. The
+        skater's own skating rating and how tired it is move it either side
+        of that base, symmetrically for both sides, so a roster has quick
+        players and slow ones without either side being the quicker side.
         """
-        return self.settings.ai_speed
+        return self.settings.ai_speed * self.speed_factor
 
     def update(self, puck, directive, scale):
         self.role = directive.role
@@ -466,6 +547,8 @@ class Goalkeeper(Player):
                          BLUE if team == 'user' else RED)
         self.width = GOALKEEPER_WIDTH
         self.rect = pygame.Rect(int(self.x), int(self.y), self.width, self.height)
+        self._next_decision = 0.0
+        self._target_y = float(SCREEN_HEIGHT // 2 - settings.goalkeeper_height // 2)
 
     @property
     def radius(self):
@@ -481,6 +564,15 @@ class Goalkeeper(Player):
         return self.settings.ai_speed * GOALKEEPER_SPEED_FACTOR
 
     @property
+    def _skill(self):
+        attr = 'skill_blue' if self.team == 'user' else 'skill_red'
+        return getattr(self.settings, attr, AI_SKILL)
+
+    def _by_skill(self, at_worst, at_best):
+        share = (max(1, min(10, self._skill)) - 1) / 9.0
+        return at_worst + (at_best - at_worst) * share
+
+    @property
     def is_user_goalie(self):
         return self.team == 'user'
 
@@ -489,8 +581,13 @@ class Goalkeeper(Player):
 
     def update(self, puck, scale):
         self._sync_rect()
-        target_y = self.predict_puck_y(puck) - self.height / 2
-        self.move_toward(self.x, target_y, self.speed * scale)
+        now = gameclock.now()
+        if now >= self._next_decision:
+            predicted_y = self.predict_puck_y(puck)
+            noise = self._by_skill(AI_GOALIE_NOISE, 0.0)
+            self._target_y = predicted_y + random.gauss(0, noise) - self.height / 2
+            self._next_decision = now + self._by_skill(*AI_REACTION_RANGE)
+        self.move_toward(self.x, self._target_y, self.speed * scale)
         # Stay inside the goal mouth.
         self.y = max(GOAL_Y_START, min(self.y, GOAL_Y_END - self.height))
         self._sync_rect()
@@ -573,6 +670,10 @@ class Goalkeeper(Player):
     def draw(self, screen):
         self._sync_rect()
         pygame.draw.rect(screen, self.color, self.rect)
+        # A rectangle, unlike a skater, can be written on corner to corner.
+        self.draw_number(screen, *self.rect.center,
+                         self.rect.width * GOALIE_JERSEY_BOX,
+                         self.rect.height * GOALIE_JERSEY_BOX)
 
 
 class FaceOff:
@@ -589,22 +690,22 @@ class FaceOff:
     def __init__(self, auto=False):
         self.auto = auto
         self.ready_at = 0.0
-        self.armed_at = 0.0
+        self.armed_at = None
         self.winner = None
 
     def start(self):
-        self.ready_at = time.time() + random.uniform(*FACE_OFF_DELAY_RANGE)
-        self.armed_at = 0.0
+        self.ready_at = gameclock.now() + random.uniform(*FACE_OFF_DELAY_RANGE)
+        self.armed_at = None
         self.winner = None
 
     @property
     def armed(self):
         """True once the puck has turned red and presses are being timed."""
-        return self.armed_at > 0.0
+        return self.armed_at is not None
 
     def update(self):
         """Arm the contest when the delay elapses; time out in the AI's favour."""
-        now = time.time()
+        now = gameclock.now()
         if not self.armed and now >= self.ready_at:
             self.armed_at = now
             if self.auto:
@@ -617,6 +718,6 @@ class FaceOff:
         """Register the player's attempt. Pressing early loses the draw."""
         if self.winner is not None:
             return self.winner
-        reaction = time.time() - self.armed_at if self.armed else -1.0
+        reaction = gameclock.now() - self.armed_at if self.armed else -1.0
         self.winner = 'user' if 0.0 < reaction <= FACE_OFF_WINDOW else 'ai'
         return self.winner
