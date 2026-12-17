@@ -177,8 +177,15 @@ class TeamBrain:
 
     @property
     def reaction_delay(self):
-        """Seconds between decisions: a weak side plays off a stale read."""
-        return self._by_skill(*AI_REACTION_RANGE)
+        """Seconds between decisions: a weak side plays off a stale read.
+
+        Clamped to at least one simulation step so the brain never fires more
+        than once per step regardless of what AI_REACTION_RANGE says — a value
+        below FIXED_STEP would otherwise make it run on every update and
+        trigger hundreds of puck-simulation calls per rendered frame.
+        """
+        from config import FIXED_STEP
+        return max(FIXED_STEP, self._by_skill(*AI_REACTION_RANGE))
 
     @property
     def aim_noise(self):
