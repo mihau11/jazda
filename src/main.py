@@ -7,6 +7,7 @@ import time  # the loop's own scheduling only; the game keeps gameclock
 import pygame
 
 import gameclock
+import fields as _fields
 import hydra
 from classes import AIPlayer, FaceOff, Goalkeeper, PlayerOrder, Puck, UserPlayer
 from config import (
@@ -1476,6 +1477,117 @@ def _draw_arrow_on(surf, color, x1, y1, x2, y2, width=3, head=14):
 
 
 _ARROW_SURF = None
+_FIELD_SURF = None
+
+# Colour palette for the field overlay.
+_COL_ATTRACT = (80,  220, 100)   # green  – pull toward
+_COL_REPEL   = (220,  80,  80)   # red    – push away
+_COL_NET     = (255, 200,   0)   # gold   – resultant vector
+_COL_TARGET  = (80,  200, 255)   # cyan   – slot destination
+
+# How many pixels a force of magnitude 1.0 becomes on screen.
+# Keep this proportional to SCALE so it looks right at any resolution.
+_FORCE_ARROW_SCALE = SCALE * 18
+
+
+def draw_field_overlay(screen, match, field_player):
+    """Potential-field visualisation for one selected AI skater.
+
+    For every force source (target slot, each team-mate, each opponent, puck):
+      - A translucent ring shows the bubble radius at the source position.
+        Green = attraction, red = repulsion.  Bright when the player is inside
+        the bubble (force is active), dim when outside.
+      - A thin arrow from the player shows the direction and relative magnitude
+        of that one contribution.
+    A thick gold arrow shows the net move_direction result.
+    A small label names the selected player and their current role.
+    """
+    global _FIELD_SURF
+    if _FIELD_SURF is None:
+        _FIELD_SURF = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    _FIELD_SURF.fill((0, 0, 0, 0))
+
+    all_directives = {**match.user_brain.directives, **match.ai_brain.directives}
+    directive = all_directives.get(field_player)
+    if directive is None:
+        return
+
+    if field_player in match.ai_players:
+        teammates, opponents = match.ai_players, match.user_side
+    else:
+        teammates, opponents = match.user_side, match.ai_players
+
+    sources = _fields.field_debug(
+        field_player, directive.target, match.puck, teammates, opponents, directive.role)
+
+    px, py = field_player.x, field_player.y
+
+    # --- bubble rings at each source ---
+    for src in sources:
+        if src.bubble <= 0:
+            continue
+        dist = math.hypot(src.sx - px, src.sy - py)
+        inside = dist < src.bubble
+        alpha  = 160 if inside else 45
+        col    = _COL_ATTRACT if src.kind == 'attract' else _COL_REPEL
+        pygame.draw.circle(_FIELD_SURF, (*col, alpha),
+                           (int(src.sx), int(src.sy)), max(2, int(src.bubble)), 1)
+
+    screen.blit(_FIELD_SURF, (0, 0))
+
+    # --- target-slot cross-hair ---
+    tx, ty = directive.target
+    r = max(3, int(SCALE * 3))
+    pygame.draw.line(screen, _COL_TARGET,
+                     (int(tx) - r, int(ty)), (int(tx) + r, int(ty)), 1)
+    pygame.draw.line(screen, _COL_TARGET,
+                     (int(tx), int(ty) - r), (int(tx), int(ty) + r), 1)
+
+    # --- per-source component arrows from player ---
+    for src in sources:
+        mag = math.hypot(src.fdx, src.fdy)
+        if mag < 1e-6:
+            continue
+        length = mag * _FORCE_ARROW_SCALE
+        ex = px + src.fdx / mag * length
+        ey = py + src.fdy / mag * length
+        col = _COL_TARGET if src.label == 'target' else (
+              _COL_ATTRACT if src.kind == 'attract' else _COL_REPEL)
+        _draw_arrow(screen, col, px, py, ex, ey, width=1, head=max(3, int(SCALE * 3)))
+
+    # --- net direction arrow (thick gold) ---
+    ndx, ndy = _fields.move_direction(
+        field_player, directive.target, match.puck, teammates, opponents, directive.role)
+    if abs(ndx) > 1e-6 or abs(ndy) > 1e-6:
+        net_len = SCALE * 28
+        _draw_arrow(screen, _COL_NET,
+                    px, py, px + ndx * net_len, py + ndy * net_len,
+                    width=2, head=max(5, int(SCALE * 5)))
+
+    # --- selection ring around player ---
+    pygame.draw.circle(screen, _COL_NET,
+                       (int(px), int(py)), field_player.radius + 4, 2)
+
+    # --- label: slot + role ---
+    font = get_font(max(10, int(SCALE * 9)))
+    label = f"{field_player.slot}  [{directive.role}]"
+    surf  = font.render(label, True, _COL_NET)
+    ly    = int(py) - field_player.radius - surf.get_height() - 2
+    screen.blit(surf, (int(px) - surf.get_width() // 2, ly))
+
+    # --- legend (bottom-right corner) ---
+    lfont  = get_font(max(9, int(SCALE * 8)))
+    margin = int(SCALE * 6)
+    items  = [(_COL_TARGET, "target slot"),
+              (_COL_ATTRACT, "attraction"),
+              (_COL_REPEL,   "repulsion"),
+              (_COL_NET,     "net direction")]
+    lh = lfont.get_height() + 2
+    ly = SCREEN_HEIGHT - margin - lh * len(items)
+    for col, text in items:
+        s = lfont.render(f"■ {text}", True, col)
+        screen.blit(s, (SCREEN_WIDTH - s.get_width() - margin, ly))
+        ly += lh
 
 
 def draw_intent_arrows(screen, match):
@@ -1728,7 +1840,7 @@ def draw_pause_overlay(screen, spectator=False):
         for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
     ], center=0.50, gap=1.5)
     draw_block(screen, [
-        (40, "P resume - C lines - V arrows - S settings - T stats - E log - M menu", ORANGE),
+        (40, "P resume - C lines - V arrows - G field - S settings - T stats - E log - M menu", ORANGE),
     ], center=0.82)
 
 
@@ -1885,6 +1997,8 @@ def game_loop(screen, settings, formation, spectator=False):
     playback = Playback()
     paused = False
     show_arrows = False
+    show_field  = False   # G: potential-field visualisation mode
+    field_player = None   # which player's field is being shown
     order_sel = None   # AI player currently selected for freeze ordering
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
@@ -1932,6 +2046,17 @@ def game_loop(screen, settings, formation, spectator=False):
                     if order_sel is not None:
                         order_sel.order_queue.clear()
 
+            # Field-mode player selection: left-click picks the nearest AI skater.
+            if (event.type == pygame.MOUSEBUTTONDOWN
+                    and show_field and event.button == 1
+                    and not (playback.frozen and not paused and not match.finished)):
+                mx, my = event.pos
+                candidates = match.skaters  # both sides are interesting
+                if candidates:
+                    nearest = min(candidates,
+                                  key=lambda s: math.hypot(s.x - mx, s.y - my))
+                    field_player = nearest
+
             if event.type != pygame.KEYDOWN:
                 continue
 
@@ -1978,6 +2103,12 @@ def game_loop(screen, settings, formation, spectator=False):
 
             if event.key == pygame.K_v:
                 show_arrows = not show_arrows
+            if event.key == pygame.K_g:
+                show_field = not show_field
+                if show_field and field_player is None and match.skaters:
+                    # Auto-select first AI skater so the mode is immediately useful.
+                    field_player = next(
+                        (s for s in match.skaters if s.ai_controlled), match.skaters[0])
 
         if paused:
             owed = 0.0
@@ -1996,6 +2127,8 @@ def game_loop(screen, settings, formation, spectator=False):
 
         _t0 = time.perf_counter()
         match.draw(screen)
+        if show_field and not match.finished and field_player is not None:
+            draw_field_overlay(screen, match, field_player)
         if show_arrows and not match.finished:
             draw_intent_arrows(screen, match)
         if playback.frozen and not paused and not match.finished:

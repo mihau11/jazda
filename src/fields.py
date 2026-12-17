@@ -16,8 +16,17 @@ yields ground and a support skater fans away from crowded space.
 """
 
 import math
+from collections import namedtuple
 
 from config import ARRIVAL_TOLERANCE, scale_px
+
+# A single field contribution returned by field_debug().
+#   label   – short human name ('target', 'mate', 'opp', 'puck')
+#   sx, sy  – world position of the source
+#   fdx,fdy – force vector this source contributes (not normalised)
+#   bubble  – influence radius in pixels (0 for the target slot)
+#   kind    – 'attract' or 'repel'
+FieldSource = namedtuple('FieldSource', ['label', 'sx', 'sy', 'fdx', 'fdy', 'bubble', 'kind'])
 
 # Role name strings — mirrored from tactics.py to avoid a circular import.
 _CHASE       = 'chase'
@@ -158,3 +167,59 @@ def move_direction(player, target, puck, teammates, opponents, role):
     if mag < _EPS:
         return 0.0, 0.0
     return fx / mag, fy / mag
+
+
+def field_debug(player, target, puck, teammates, opponents, role):
+    """Return every individual force contribution acting on ``player``.
+
+    Mirrors move_direction() exactly, but instead of summing into one vector
+    it emits a FieldSource per source so the caller can draw them separately.
+    Returns an empty list when the player is already at its target.
+    """
+    tx, ty = target
+    slot_dx = tx - player.x
+    slot_dy = ty - player.y
+    slot_dist = math.hypot(slot_dx, slot_dy)
+    if slot_dist <= ARRIVAL_TOLERANCE:
+        return []
+
+    rep_scale = _arrival_repulsion_scale(slot_dist)
+    sources = []
+
+    # 1. Target-slot attraction (no bubble — always active).
+    fdx = (slot_dx / slot_dist) * _TARGET_WEIGHT
+    fdy = (slot_dy / slot_dist) * _TARGET_WEIGHT
+    sources.append(FieldSource('target', tx, ty, fdx, fdy, 0.0, 'attract'))
+
+    # 2. Teammate repulsions.
+    for mate in teammates:
+        if mate is player:
+            continue
+        fx, fy = _repel(0.0, 0.0, player.x, player.y,
+                        mate.x, mate.y, _MATE_BUBBLE, _MATE_PEAK * rep_scale)
+        sources.append(FieldSource('mate', mate.x, mate.y, fx, fy, _MATE_BUBBLE, 'repel'))
+
+    # 3. Opponent pressure (role-dependent sign).
+    if role == _CHASE:
+        for opp in opponents:
+            fx, fy = _repel(0.0, 0.0, player.x, player.y,
+                            opp.x, opp.y, _OPP_BUBBLE,
+                            _EVADE_PEAK * _CHASE_EVADE_SCALE * rep_scale)
+            sources.append(FieldSource('opp', opp.x, opp.y, fx, fy, _OPP_BUBBLE, 'repel'))
+    elif role in _PRESS_ROLES:
+        for opp in opponents:
+            fx, fy = _attract(0.0, 0.0, player.x, player.y,
+                              opp.x, opp.y, _OPP_BUBBLE, _PRESS_PEAK * rep_scale)
+            sources.append(FieldSource('opp', opp.x, opp.y, fx, fy, _OPP_BUBBLE, 'attract'))
+    else:
+        for opp in opponents:
+            fx, fy = _repel(0.0, 0.0, player.x, player.y,
+                            opp.x, opp.y, _OPP_BUBBLE, _EVADE_PEAK * rep_scale)
+            sources.append(FieldSource('opp', opp.x, opp.y, fx, fy, _OPP_BUBBLE, 'repel'))
+
+    # 4. Puck pull.
+    fx, fy = _attract(0.0, 0.0, player.x, player.y,
+                      puck.x, puck.y, _PUCK_BUBBLE, _PUCK_PEAK * rep_scale)
+    sources.append(FieldSource('puck', puck.x, puck.y, fx, fy, _PUCK_BUBBLE, 'attract'))
+
+    return sources
