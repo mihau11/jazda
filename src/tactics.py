@@ -22,6 +22,7 @@ import gameclock
 from classes import distance, lane_is_clear, simulate_puck
 from config import (
     AI_AIM_NOISE_RANGE,
+    SCREEN_WIDTH,
     AI_MISTAKE_RANGE,
     AI_POSITIONING_NOISE,
     AI_REACTION_RANGE,
@@ -64,6 +65,11 @@ from config import (
     TRAILER_DEPTH,
 )
 from rink import confine
+
+# Players within this distance of the puck get fresh directives every step,
+# even when the full team decision is not due yet.  Those further away hold
+# their last directive — their slot barely changes between team decisions.
+_NEAR_PUCK_RADIUS = SCREEN_WIDTH * 0.22
 
 # Which side of the puck the play is on. ATTACK means we have it, DEFEND means
 # they do, LOOSE means it is nobody's yet.
@@ -251,9 +257,12 @@ class TeamBrain:
     def plan(self, puck, side, opponents, opponent_goalie=None):
         """Return this side's directives, keyed by player.
 
-        Between decisions the previous directives stand, which is what the
-        reaction delay is made of: the skaters keep skating to where the puck
-        was last worth going.
+        Full team decisions (role assignment, puck path, spacing) run at the
+        brain's reaction_delay rate.  Between them, players close to the puck
+        get their directive recomputed every step — their target slot moves fast
+        and they need a fresh read.  Players further away hold their last
+        directive; their position barely changes between full decisions so the
+        stale read is fine and skipping the work is free performance.
         """
         if not any(player.ai_controlled for player in side):
             return {}
@@ -262,7 +271,21 @@ class TeamBrain:
         if not self.directives or now >= self._next_decision:
             self._decide(puck, side, opponents, opponent_goalie, now)
             self._next_decision = now + self.reaction_delay
+        else:
+            self._refresh_near_puck(puck, side, opponents, opponent_goalie)
         return self.directives
+
+    def _refresh_near_puck(self, puck, side, opponents, opponent_goalie):
+        """Recompute directives only for players close to the puck.
+
+        Roles stay fixed (last full decision); only the target coordinates and
+        aim are refreshed.  No puck simulation runs here — _directive_for does
+        simple geometry — so this is cheap even when called every step.
+        """
+        for player, directive in list(self.directives.items()):
+            if distance(player.x, player.y, puck.x, puck.y) <= _NEAR_PUCK_RADIUS:
+                self.directives[player] = self._directive_for(
+                    player, directive.role, puck, side, opponents, opponent_goalie)
 
     def _decide(self, puck, side, opponents, opponent_goalie, now):
         # Simulate the puck path once for the whole decision cycle.
