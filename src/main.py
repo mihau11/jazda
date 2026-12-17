@@ -37,7 +37,6 @@ from config import (
     CHANGE_DESPERATE,
     CHANGE_SAFE_DEPTH,
     MAX_FRAME_WORK,
-    PERF_WINDOW_DEFAULT,
     MIN_FONT_SIZE,
     NETTING,
     ORANGE,
@@ -1846,7 +1845,9 @@ class Playback:
 
 
 def advance(match, keys, owed):
-    """Run whole fixed steps out of ``owed`` seconds; return ``(owed, steps)``.
+    """Run whole fixed steps out of ``owed`` seconds.
+
+    Returns ``(owed_remaining, steps_run, deadline_hit)``.
 
     One step per reference frame of simulation time owed. Stepping the
     simulation rather than stretching a single update by the frame time is
@@ -1862,152 +1863,23 @@ def advance(match, keys, owed):
     that runs out. A window drag, a breakpoint and a speed beyond the
     machine's reach are then all the same thing, handled the same way: the
     window keeps answering, and the match runs as fast as it can be run.
-
-    The second return value is how many steps actually ran; the perf overlay
-    uses it to show steps-per-frame.
     """
     deadline = time.perf_counter() + MAX_FRAME_WORK
     steps = 0
     while owed >= FIXED_STEP:
-        # The match clock is the simulation's own: it moves a step at a time,
-        # here, and nowhere else. Everything timed in the game is timed by it.
         gameclock.tick(FIXED_STEP)
         match.update(keys, 1.0)
         owed -= FIXED_STEP
         steps += 1
         if time.perf_counter() >= deadline:
-            return 0.0, steps
-    return owed, steps
-
-
-class _PerfOverlay:
-    """Performance readout in its own OS window, toggled with G during play.
-
-    The window is created lazily on first show and destroyed with the match.
-    Closing its title-bar X hides it without quitting the game.  All metrics
-    are EMA-smoothed so the numbers stay readable at high frame rates.
-    """
-
-    _SMOOTH  = 0.12   # EMA factor
-    _W, _H   = 560, 68
-    _PAD     = 7
-    _BG      = (18, 18, 18)
-    _FG      = ORANGE
-    _FONT_SZ = 15
-
-    def __init__(self):
-        self.visible = False
-        self._win      = None
-        self._renderer = None
-        self._font     = None
-        self._sim_ms   = 0.0
-        self._draw_ms  = 0.0
-        self._frame_ms = 16.67
-        self._steps    = 1.0
-
-    # ------------------------------------------------------------------ state
-
-    def toggle(self):
-        if self.visible:
-            self._hide()
-        else:
-            self._show()
-
-    def _show(self):
-        self.visible = True
-        if self._win is None:
-            from pygame._sdl2.video import Window as _Window, Renderer as _Renderer
-            self._win = _Window("Perf", size=(self._W, self._H))
-            self._renderer = _Renderer(self._win)
-            self._font = pygame.font.SysFont('consolas,monospace', self._FONT_SZ)
-        self._win.show()
-
-    def _hide(self):
-        self.visible = False
-        if self._win is not None:
-            self._win.hide()
-
-    def destroy(self):
-        """Call when the game loop exits."""
-        if self._win is not None:
-            del self._renderer
-            self._renderer = None
-            self._win.destroy()
-            self._win = None
-
-    # ------------------------------------------------------------------ events
-
-    def handle_event(self, event):
-        """Filter game-loop events; returns True if the event was consumed."""
-        if self._win is None:
-            return False
-        # pygame 2.x raises WINDOWCLOSE per-window; compare by numeric SDL id
-        # (object identity can fail if the event wraps a fresh Python wrapper).
-        if event.type == pygame.WINDOWCLOSE:
-            try:
-                if event.window.id == self._win.id:
-                    self._hide()
-                    return True
-            except AttributeError:
-                pass
-        return False
-
-    # ------------------------------------------------------------------ data
-
-    def record(self, sim_ms, draw_ms, frame_ms, steps):
-        a = self._SMOOTH
-        self._sim_ms   += (sim_ms   - self._sim_ms)   * a
-        self._draw_ms  += (draw_ms  - self._draw_ms)  * a
-        self._frame_ms += (frame_ms - self._frame_ms) * a
-        self._steps    += (steps    - self._steps)    * a
-
-    # ------------------------------------------------------------------ render
-
-    def update(self):
-        """Redraw the perf window.  No-op when hidden or not yet created."""
-        if not self.visible or self._win is None:
-            return
-        from pygame._sdl2.video import Texture as _Texture
-        budget_pct  = self._sim_ms / (MAX_FRAME_WORK * 1000.0) * 100.0
-        fps_live    = 1000.0 / max(self._frame_ms, 0.1)
-        ms_per_step = self._sim_ms / max(self._steps, 0.5)
-        lines = [
-            (f"sim   {self._sim_ms:5.1f} ms"
-             f"   {self._steps:.1f} steps"
-             f"   {ms_per_step:.1f} ms/step"
-             f"   budget {budget_pct:.0f}%"),
-            f"draw  {self._draw_ms:5.1f} ms",
-            f"frame {self._frame_ms:5.1f} ms   {fps_live:.0f} fps",
-        ]
-        ren = self._renderer
-        ren.draw_color = self._BG + (255,)
-        ren.clear()
-        y = self._PAD
-        for line in lines:
-            text_surf = self._font.render(line, True, self._FG)
-            tex = _Texture.from_surface(ren, text_surf)
-            w, h = text_surf.get_size()
-            ren.blit(tex, pygame.Rect(self._PAD, y, w, h))
-            del tex
-            y += h + 2
-        ren.present()
+            return 0.0, steps, True
+    return owed, steps, False
 
 
 def game_loop(screen, settings, formation, spectator=False):
     """Play one match. Returns 'QUIT' or 'MENU'."""
     clock = pygame.time.Clock()
     match = Match(settings, formation, spectator)
-    perf = _PerfOverlay()
-    if PERF_WINDOW_DEFAULT:
-        perf.toggle()
-    try:
-        return _game_loop_inner(screen, settings, match, spectator, clock, perf)
-    finally:
-        perf.destroy()
-
-
-def _game_loop_inner(screen, settings, match, spectator, clock, perf):
-    """Inner game loop extracted so game_loop can guarantee perf.destroy()."""
     # Only the observer gets to run the clock: there is nobody on the ice to
     # play the game out of time with.
     playback = Playback()
@@ -2016,12 +1888,21 @@ def _game_loop_inner(screen, settings, match, spectator, clock, perf):
     order_sel = None   # AI player currently selected for freeze ordering
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
+    # --- perf tracking ---
+    _pt_frames   = 0       # render frames since last print
+    _pt_sim_ms   = 0.0     # accumulated simulate wall time (ms)
+    _pt_render_ms= 0.0     # accumulated render wall time (ms)
+    _pt_frame_ms = 0.0     # accumulated total frame time (ms)
+    _pt_steps    = 0       # total simulation steps
+    _pt_drops    = 0       # frames where the deadline was hit
+    _pt_next     = time.perf_counter() + 1.0   # when to print next
+
     while True:
         frame_time = clock.tick(RENDER_FPS_CAP) / 1000.0
+        _pt_frame_ms += frame_time * 1000.0
+        _pt_frames   += 1
 
         for event in hydra.events():
-            if perf.handle_event(event):
-                continue
             if event.type == pygame.QUIT:
                 return 'QUIT'
 
@@ -2097,28 +1978,23 @@ def _game_loop_inner(screen, settings, match, spectator, clock, perf):
 
             if event.key == pygame.K_v:
                 show_arrows = not show_arrows
-            if event.key == pygame.K_g:
-                perf.toggle()
 
-        steps_this_frame = 0
         if paused:
-            # A pause owes the simulation nothing; resuming must not fast-forward.
             owed = 0.0
-            sim_ms = 0.0
         else:
-            # A frozen observer buys no simulation time, so the match stands
-            # still while the loop keeps drawing it.
             speed = 1.0 if playback is None else playback.speed
             ran = gameclock.now()
-            _t_sim = time.perf_counter()
-            owed, steps_this_frame = advance(match, pygame.key.get_pressed(),
-                                             owed + frame_time * speed)
-            sim_ms = (time.perf_counter() - _t_sim) * 1000.0
+            _t0 = time.perf_counter()
+            owed, _steps, _hit = advance(match, pygame.key.get_pressed(),
+                                         owed + frame_time * speed)
+            _pt_sim_ms += (time.perf_counter() - _t0) * 1000.0
+            _pt_steps  += _steps
+            if _hit:
+                _pt_drops += 1
             if playback is not None:
                 playback.measure(gameclock.now() - ran, frame_time)
 
-        # The world first, overlays on top, a single flip per frame.
-        _t_draw = time.perf_counter()
+        _t0 = time.perf_counter()
         match.draw(screen)
         if show_arrows and not match.finished:
             draw_intent_arrows(screen, match)
@@ -2130,13 +2006,31 @@ def _game_loop_inner(screen, settings, match, spectator, clock, perf):
             draw_pause_overlay(screen, spectator)
         else:
             draw_playback(screen, playback)
-        # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())
         pygame.display.flip()
-        draw_ms = (time.perf_counter() - _t_draw) * 1000.0
+        _pt_render_ms += (time.perf_counter() - _t0) * 1000.0
 
-        perf.record(sim_ms, draw_ms, frame_time * 1000.0, steps_this_frame)
-        perf.update()
+        now_t = time.perf_counter()
+        if now_t >= _pt_next and _pt_frames > 0:
+            fps_avg   = _pt_frames / max(now_t - (_pt_next - 1.0), 1e-9)
+            frm_avg   = _pt_frame_ms / _pt_frames
+            sim_avg   = _pt_sim_ms   / _pt_frames
+            rnd_avg   = _pt_render_ms / _pt_frames
+            idle_avg  = max(0.0, frm_avg - sim_avg - rnd_avg)
+            spf       = (_pt_sim_ms / _pt_steps) if _pt_steps else 0.0
+            drop_flag = f"  \033[31mDROP×{_pt_drops}\033[0m" if _pt_drops else ""
+            print(
+                f"[perf]  {fps_avg:4.0f} fps"
+                f"  │  frame {frm_avg:5.1f}ms"
+                f"  │  sim {sim_avg:5.1f}ms"
+                f" ({_pt_steps}steps, {spf:.2f}ms/step)"
+                f"  │  render {rnd_avg:4.1f}ms"
+                f"  │  idle {idle_avg:4.1f}ms"
+                + drop_flag
+            )
+            _pt_frames = _pt_steps = _pt_drops = 0
+            _pt_sim_ms = _pt_render_ms = _pt_frame_ms = 0.0
+            _pt_next = now_t + 1.0
 
 
 def main():
