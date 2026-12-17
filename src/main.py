@@ -1214,9 +1214,19 @@ def _change_size(rows, room, span, lines):
 
 _SW_BG       = ( 28,  32,  42)   # dark navy background
 _SW_HDR      = ( 50,  56,  72)   # section heading row tint
-_SW_USER_ROW = ( 28,  40,  70)   # user-team player rows
-_SW_AI_ROW   = ( 60,  28,  28)   # ai-team player rows
+_SW_USER_ROW = ( 28,  40,  70)   # bench user-team player rows
+_SW_AI_ROW   = ( 60,  28,  28)   # bench AI-team player rows
+_SW_USER_ON  = ( 55,  90, 160)   # on-ice user player (highlighted)
+_SW_AI_ON    = (140,  52,  52)   # on-ice AI player (highlighted)
 _SW_TOTAL    = ( 44,  48,  60)   # totals row tint
+
+
+def _on_ice_ids(roster):
+    """Return set of id() for every player currently on the ice."""
+    ids = {id(p) for p in roster.on_ice.values() if p is not None}
+    if roster.goalie is not None:
+        ids.add(id(roster.goalie))
+    return ids
 
 # Same columns as the in-game panel, with an extra SOG% (shot efficiency)
 # for skaters and kept SV for goalies.  The window adds team totals rows and
@@ -1317,10 +1327,48 @@ class StatsWindow:
             surf.blit(msg, (w // 2 - msg.get_width() // 2, h // 2))
             return
 
-        # Choose the largest font that fits both width and height.
-        # Budget: 2 section headings + 2 col-header rows + all players + 2 totals rows
-        total_rows = 2 + 2 + len(all_rows) + 2
+        user_on_ice = _on_ice_ids(match.rosters['user'])
+        ai_on_ice   = _on_ice_ids(match.rosters['ai'])
+
+        team_user = "BLUE TEAM" if match.spectator else "YOUR TEAM"
+        team_ai   = "RED TEAM"  if match.spectator else "OPPONENT"
+
         avail_h = h - y - margin
+        col_sep = margin * 2
+
+        # --- try two-column layout -------------------------------------------
+        # Each team gets half the width; rows needed = 1 heading + 1 col-hdr +
+        # max(user, ai) players + 1 totals row
+        half_w = (w - 2 * margin - col_sep) // 2
+        max_rows_2col = max(len(user_rows), len(ai_rows), 1)
+        lines_2col = 1 + 1 + max_rows_2col + 1
+        step_h2 = avail_h / max(lines_2col, 1)
+        size2 = max(self.MIN_FONT, min(self.IDEAL_FONT, int(step_h2 * 0.80)))
+        while size2 > self.MIN_FONT:
+            font2 = get_font(size2)
+            ws2, gap2 = self._col_widths(font2, all_rows)
+            if sum(ws2) + gap2 * (len(ws2) - 1) <= half_w:
+                break
+            size2 -= 1
+        font2 = get_font(size2)
+        ws2, gap2 = self._col_widths(font2, all_rows)
+        table_w2 = sum(ws2) + gap2 * (len(ws2) - 1)
+
+        if table_w2 <= half_w:
+            line_h2 = max(step_h2, font2.get_height() + 2)
+            x_ai = margin + half_w + col_sep
+            self._draw_section(surf, font2, y, margin, half_w,
+                               line_h2, ws2, gap2,
+                               team_user, user_rows,
+                               _SW_USER_ROW, _SW_USER_ON, user_on_ice)
+            self._draw_section(surf, font2, y, x_ai, half_w,
+                               line_h2, ws2, gap2,
+                               team_ai, ai_rows,
+                               _SW_AI_ROW, _SW_AI_ON, ai_on_ice)
+            return
+
+        # --- single-column fallback ------------------------------------------
+        total_rows = 2 + 2 + len(all_rows) + 2
         step_h = avail_h / max(total_rows, 1)
         size = max(self.MIN_FONT, min(self.IDEAL_FONT, int(step_h * 0.80)))
         room = w - 2 * margin
@@ -1333,13 +1381,14 @@ class StatsWindow:
         font = get_font(size)
         ws, gap = self._col_widths(font, all_rows)
         line_h = max(step_h, font.get_height() + 2)
-
-        team_user = "BLUE TEAM" if match.spectator else "YOUR TEAM"
-        team_ai   = "RED TEAM"  if match.spectator else "OPPONENT"
-        y = self._draw_section(surf, font, y, margin, line_h, ws, gap,
-                               team_user, user_rows, _SW_USER_ROW)
-        self._draw_section(surf, font, y, margin, line_h, ws, gap,
-                           team_ai, ai_rows, _SW_AI_ROW)
+        y = self._draw_section(surf, font, y, margin, room,
+                               line_h, ws, gap,
+                               team_user, user_rows,
+                               _SW_USER_ROW, _SW_USER_ON, user_on_ice)
+        self._draw_section(surf, font, y, margin, room,
+                           line_h, ws, gap,
+                           team_ai, ai_rows,
+                           _SW_AI_ROW, _SW_AI_ON, ai_on_ice)
 
     def _col_widths(self, font, all_rows):
         gap = max(4, font.size("  ")[0])
@@ -1350,47 +1399,49 @@ class StatsWindow:
             ws.append(max(font.size(c)[0] for c in cells))
         return ws, gap
 
-    def _draw_section(self, surf, font, y, margin, line_h, ws, gap,
-                      heading, rows, row_tint):
-        sw = surf.get_width()
-
-        # Section heading bar
-        pygame.draw.rect(surf, _SW_HDR, (0, int(y), sw, int(line_h)))
+    def _draw_section(self, surf, font, y, sec_x, sec_w,
+                      line_h, ws, gap,
+                      heading, rows, row_tint, on_tint, on_ice_ids):
+        # Section heading bar (only covers this section's column)
+        pygame.draw.rect(surf, _SW_HDR, (sec_x, int(y), sec_w, int(line_h)))
         h_surf = font.render(heading, True, ORANGE)
-        surf.blit(h_surf, (margin, int(y + (line_h - h_surf.get_height()) / 2)))
+        surf.blit(h_surf, (sec_x + 4, int(y + (line_h - h_surf.get_height()) / 2)))
         y += line_h
 
         if not rows:
             nb = font.render("nobody", True, DIM)
-            surf.blit(nb, (margin, int(y)))
+            surf.blit(nb, (sec_x + 4, int(y)))
             return y + line_h * 2
 
         # Column-header row
         hdrs = [hdr for hdr, _, _ in _STATS_WIN_COLS]
-        self._draw_row(surf, font, margin, y, ws, gap, hdrs, DIM)
+        self._draw_row(surf, font, sec_x, y, ws, gap, hdrs, DIM)
         y += line_h
 
         # Player rows
         for profile, stat in rows:
-            pygame.draw.rect(surf, row_tint, (0, int(y), sw, int(line_h) - 1))
+            on_ice = id(profile) in on_ice_ids
+            tint = on_tint if on_ice else row_tint
+            text_col = WHITE if on_ice else DIM
+            pygame.draw.rect(surf, tint, (sec_x, int(y), sec_w, int(line_h) - 1))
             cells = [getter(profile, stat) for _, getter, _ in _STATS_WIN_COLS]
-            self._draw_row(surf, font, margin, y, ws, gap, cells, WHITE)
+            self._draw_row(surf, font, sec_x, y, ws, gap, cells, text_col)
             y += line_h
 
         # Totals row
-        pygame.draw.rect(surf, _SW_TOTAL, (0, int(y), sw, int(line_h) - 1))
-        self._draw_row(surf, font, margin, y, ws, gap, self._totals(rows), ORANGE)
+        pygame.draw.rect(surf, _SW_TOTAL, (sec_x, int(y), sec_w, int(line_h) - 1))
+        self._draw_row(surf, font, sec_x, y, ws, gap, self._totals(rows), ORANGE)
         y += line_h
 
         return y + 4   # small gap between sections
 
-    def _draw_row(self, surf, font, margin, y, ws, gap, cells, color):
-        x = margin
-        for (_, _, right), w, cell in zip(_STATS_WIN_COLS, ws, cells):
+    def _draw_row(self, surf, font, x, y, ws, gap, cells, color):
+        cx = x
+        for (_, _, right), cw, cell in zip(_STATS_WIN_COLS, ws, cells):
             cs = font.render(cell, True, color)
-            cx = x + w - cs.get_width() if right else x
-            surf.blit(cs, (int(cx), int(y + 1)))
-            x += w + gap
+            draw_x = cx + cw - cs.get_width() if right else cx
+            surf.blit(cs, (int(draw_x), int(y + 1)))
+            cx += cw + gap
 
     @staticmethod
     def _totals(rows):
