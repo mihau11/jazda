@@ -1889,7 +1889,7 @@ class _PerfOverlay:
     """
 
     _SMOOTH  = 0.12   # EMA factor
-    _W, _H   = 560, 86
+    _W, _H   = 560, 68
     _PAD     = 7
     _BG      = (18, 18, 18)
     _FG      = ORANGE
@@ -1917,7 +1917,7 @@ class _PerfOverlay:
         self.visible = True
         if self._win is None:
             from pygame._sdl2.video import Window as _Window, Renderer as _Renderer
-            self._win = _Window("Perf", size=(self._W, self._H), borderless=True)
+            self._win = _Window("Perf", size=(self._W, self._H))
             self._renderer = _Renderer(self._win)
             self._font = pygame.font.SysFont('consolas,monospace', self._FONT_SZ)
         self._win.show()
@@ -1939,17 +1939,17 @@ class _PerfOverlay:
 
     def handle_event(self, event):
         """Filter game-loop events; returns True if the event was consumed."""
-        if event.type == pygame.WINDOWCLOSE and self._win is not None:
-            # pygame.WINDOWCLOSE carries a .window attribute (pygame 2.x)
+        if self._win is None:
+            return False
+        # pygame 2.x raises WINDOWCLOSE per-window; compare by numeric SDL id
+        # (object identity can fail if the event wraps a fresh Python wrapper).
+        if event.type == pygame.WINDOWCLOSE:
             try:
-                if event.window == self._win:
+                if event.window.id == self._win.id:
                     self._hide()
                     return True
             except AttributeError:
-                # Fallback: any WINDOWCLOSE that is not the main display
-                if pygame.display.get_surface() is not None:
-                    self._hide()
-                    return True
+                pass
         return False
 
     # ------------------------------------------------------------------ data
