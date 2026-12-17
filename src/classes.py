@@ -419,7 +419,7 @@ class UserPlayer(Player):
         return self.settings.user_speed * self.speed_factor
 
     def handle_input(self, keys, puck, opponent_goal, scale):
-        boosting = keys[pygame.K_SPACE]
+        boosting = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
         step = self.speed * scale
         if boosting:
             step *= PLAYER_BOOST_MULTIPLIER
