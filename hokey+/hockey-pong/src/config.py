@@ -8,8 +8,8 @@ settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 300
-SCREEN_HEIGHT = 200
+SCREEN_WIDTH = 1280
+SCREEN_HEIGHT = 720
 
 # Length of a simulation step, and the unit every speed below is written in.
 # This is *not* a frame-rate limit: raising it shrinks the step, so the same
@@ -157,6 +157,8 @@ CONTACT_GRACE = 0.15             # seconds a striker ignores puck collisions
 ARRIVAL_TOLERANCE = scale_px(2.0)   # distance at which a target is reached
 PREDICTION_STEPS = 240           # frames a goalie looks ahead
 PUCK_STALL_SPEED = scale_px(0.75)   # below this the puck counts as stopped
+FLASH_DURATION = 0.22               # seconds a hit flash stays visible
+FLASH_RADIUS = scale_px(22.0)       # outer radius of the flash ring at its peak
 PUCK_STALL_TIMEOUT = 3.0         # seconds of stalling before a new face-off
 FACE_OFF_DELAY_RANGE = (1.0, 3.0)
 FACE_OFF_WINDOW = 0.5            # reaction window once the puck turns red

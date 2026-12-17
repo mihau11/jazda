@@ -107,16 +107,18 @@ USER_POSITIONS = ('center',) + USER_AI_POSITIONS
 AI_POSITIONS = ('center', 'right_defense', 'left_wing', 'left_defense', 'right_wing')
 
 CONTROLS = (
-    "Move: W A S D          Boost: hold SPACE",
+    "Move: W A S D          Boost: hold SHIFT       SPACE freeze/unfreeze",
     "Shoot: tap I J K L , . U O M      (K aims at the goal)",
-    "Face-off: SPACE when the puck turns red",
+    "Face-off: F when the puck turns red",
+    "LEFT/RIGHT change game speed        V toggle intent arrows",
     "Pause with P or ESC, then C to change your lines",
 )
 SPECTATOR_CONTROLS = (
     "Nothing to play: both lines are computer-played",
     "Face-offs settle themselves, so there is no draw to win",
     "LEFT/RIGHT slow the game down or speed it up",
-    "SPACE freezes the play and lets it go again",
+    "SPACE freezes/unfreezes the play",
+    "V toggles intent arrows: where each player is headed and what they plan to do",
     "Pause with P or ESC to tune the game as it runs",
     "C shows the blue bench: numbers, ratings and roles",
 )
@@ -146,7 +148,7 @@ def draw_playback(screen, playback):
     if playback.frozen:
         # A still rink and a slow one look alike for the first moment, so the
         # freeze says so on the ice as well as in the corner.
-        draw_centered(screen, 34, "SPACE resumes - LEFT/RIGHT change speed",
+        draw_centered(screen, 34, "SPACE to unfreeze - LEFT/RIGHT change speed",
                       SCREEN_HEIGHT * 0.92, BLACK)
 
 
@@ -623,13 +625,6 @@ class Match:
         resolve_player_overlaps(self.skaters)
         for player in self.skaters:
             player.mark_position()
-            if player.collide_with_puck(self.puck) and player.profile:
-                self._icing_candidate = None
-                self.game_stats.record_touch(player.profile, player.team)
-                self.event_log.record_touch(
-                    player.profile, player.team,
-                    player.x, player.y,
-                    self.puck.x, self.puck.y)
 
         for goalie in self.goalies:
             mates, rivals = (
@@ -722,6 +717,7 @@ class Match:
     def draw(self, screen):
         draw_rink(screen)
         self.puck.draw(screen)
+        self.puck.draw_flash(screen)
         for goalie in self.goalies:
             goalie.draw(screen)
         for player in self.skaters:
@@ -745,7 +741,7 @@ class Match:
         y += draw_centered(screen, 28, time_str, y, color) * LINE_SPACING
 
         if self.state == 'FACE_OFF' and not self.spectator:
-            hint = "NOW!" if self.face_off.armed else "Press SPACE when the puck turns red"
+            hint = "NOW!" if self.face_off.armed else "Press F when the puck turns red"
             draw_centered(screen, 32, hint, y, BLACK)
 
         if gameclock.now() < self._icing_message_until:
@@ -1441,6 +1437,56 @@ def _draw_arrow(screen, color, x1, y1, x2, y2, width=3, head=14):
     pygame.draw.polygon(screen, color, [tip, left_pt, right_pt])
 
 
+def _draw_arrow_on(surf, color, x1, y1, x2, y2, width=3, head=14):
+    """Arrow on any Surface; color may include an alpha component."""
+    if math.hypot(x2 - x1, y2 - y1) < 2:
+        return
+    pygame.draw.line(surf, color, (int(x1), int(y1)), (int(x2), int(y2)), width)
+    angle = math.atan2(y2 - y1, x2 - x1)
+    tip = (int(x2), int(y2))
+    left_pt = (int(x2 - head * math.cos(angle - math.pi / 6)),
+               int(y2 - head * math.sin(angle - math.pi / 6)))
+    right_pt = (int(x2 - head * math.cos(angle + math.pi / 6)),
+                int(y2 - head * math.sin(angle + math.pi / 6)))
+    pygame.draw.polygon(surf, color, [tip, left_pt, right_pt])
+
+
+_ARROW_SURF = None
+
+
+def draw_intent_arrows(screen, match):
+    """Transparent overlay: movement targets and puck-action aims for every AI skater.
+
+    Dim team-coloured arrows show where each skater is skating; a bright arrow
+    on the chaser shows where it intends to put the puck (orange = shoot,
+    cyan = pass, light grey = carry or dump).
+    """
+    global _ARROW_SURF
+    if _ARROW_SURF is None:
+        _ARROW_SURF = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    _ARROW_SURF.fill((0, 0, 0, 0))
+
+    all_directives = {**match.user_brain.directives, **match.ai_brain.directives}
+    for player, directive in all_directives.items():
+        move_color = (80, 110, 230, 150) if player.team == 'user' else (230, 80, 80, 150)
+        tx, ty = directive.target
+        _draw_arrow_on(_ARROW_SURF, move_color,
+                       player.x, player.y, tx, ty, width=2, head=10)
+
+        if directive.aim is not None:
+            ax, ay = directive.aim
+            if directive.action == 'shoot':
+                aim_color = (*ORANGE, 230)
+            elif directive.action == 'pass':
+                aim_color = (80, 220, 255, 230)
+            else:
+                aim_color = (210, 210, 210, 180)
+            _draw_arrow_on(_ARROW_SURF, aim_color,
+                           player.x, player.y, ax, ay, width=3, head=14)
+
+    screen.blit(_ARROW_SURF, (0, 0))
+
+
 def _draw_snapshot_marker(screen, x, y, radius, circle_color, number, label,
                            label_above=True):
     """Filled circle with jersey number and a name tag above or below."""
@@ -1602,7 +1648,7 @@ def draw_pause_overlay(screen, spectator=False):
         for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
     ], center=0.50, gap=1.5)
     draw_block(screen, [
-        (40, "P resume - C lines - S settings - T stats - E log - M menu", ORANGE),
+        (40, "P resume - C lines - V arrows - S settings - T stats - E log - M menu", ORANGE),
     ], center=0.82)
 
 
@@ -1754,8 +1800,9 @@ def game_loop(screen, settings, formation, spectator=False):
     match = Match(settings, formation, spectator)
     # Only the observer gets to run the clock: there is nobody on the ice to
     # play the game out of time with.
-    playback = Playback() if spectator else None
+    playback = Playback()
     paused = False
+    show_arrows = False
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
     while True:
@@ -1796,17 +1843,17 @@ def game_loop(screen, settings, formation, spectator=False):
             elif paused and event.key == pygame.K_e:
                 if not show_event_log(screen, match):
                     return 'QUIT'
-            elif playback is not None and not paused:
-                # An observer has no skater to steer, so the keys that would
-                # play the match run it instead.
-                if event.key == pygame.K_LEFT:
-                    playback.slower()
-                elif event.key == pygame.K_RIGHT:
-                    playback.faster()
-                elif event.key == pygame.K_SPACE:
-                    playback.toggle_freeze()
-            elif not paused and event.key == pygame.K_SPACE:
+            elif not paused and not match.finished and event.key == pygame.K_SPACE:
+                playback.toggle_freeze()
+            elif not paused and event.key == pygame.K_f:
                 match.press_face_off()
+            elif not match.finished and event.key == pygame.K_LEFT:
+                playback.slower()
+            elif not match.finished and event.key == pygame.K_RIGHT:
+                playback.faster()
+
+            if event.key == pygame.K_v:
+                show_arrows = not show_arrows
 
         if paused:
             # A pause owes the simulation nothing; resuming must not fast-forward.
@@ -1823,11 +1870,13 @@ def game_loop(screen, settings, formation, spectator=False):
 
         # The world first, overlays on top, a single flip per frame.
         match.draw(screen)
+        if show_arrows and not match.finished:
+            draw_intent_arrows(screen, match)
         if match.finished:
             draw_game_over_overlay(screen, match)
         elif paused:
             draw_pause_overlay(screen, spectator)
-        elif playback is not None:
+        else:
             draw_playback(screen, playback)
         # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())

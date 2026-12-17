@@ -19,6 +19,8 @@ from config import (
     BLACK,
     BLUE,
     CONTACT_GRACE,
+    FLASH_DURATION,
+    FLASH_RADIUS,
     FACE_OFF_DELAY_RANGE,
     FACE_OFF_WINDOW,
     GOALKEEPER_CLEAR_ANGLE,
@@ -144,6 +146,9 @@ class Puck:
                    SCREEN_HEIGHT // 2 if y is None else y)
         self.dx = 0.0
         self.dy = 0.0
+        self._flash_time = -math.inf
+        self._flash_x = 0.0
+        self._flash_y = 0.0
         self.launch()
 
     @property
@@ -200,6 +205,30 @@ class Puck:
         self.dx = 0.0
         self.dy = 0.0
         self.color = BLACK
+
+    def flash_hit(self):
+        """Record a hit at the puck's current position for the flash effect."""
+        self._flash_time = gameclock.now()
+        self._flash_x = self.x
+        self._flash_y = self.y
+
+    def draw_flash(self, screen):
+        """Expanding ring that fades out after a hit."""
+        age = gameclock.now() - self._flash_time
+        if age >= FLASH_DURATION:
+            return
+        t = age / FLASH_DURATION          # 0 = fresh, 1 = gone
+        brightness = int(230 * (1.0 - t))
+        radius = int(self.radius + (FLASH_RADIUS - self.radius) * t)
+        width = max(1, round(4 * (1.0 - t * 0.6)))
+        size = radius * 2 + 4
+        surf = pygame.Surface((size, size))
+        surf.fill((0, 0, 0))
+        pygame.draw.circle(surf, (brightness, brightness, 0),
+                           (size // 2, size // 2), radius, width)
+        screen.blit(surf, (int(self._flash_x) - size // 2,
+                           int(self._flash_y) - size // 2),
+                    special_flags=pygame.BLEND_ADD)
 
     def draw(self, screen):
         pygame.draw.circle(screen, self.color, (int(self.x), int(self.y)), self.radius)
@@ -258,6 +287,7 @@ class Player:
         puck.dx = dx * speed_multiplier
         puck.dy = dy * speed_multiplier
         self.last_strike_time = gameclock.now()
+        puck.flash_hit()
         return True
 
     def strike_toward(self, puck, x, y, speed_factor=1.0):
@@ -419,7 +449,7 @@ class UserPlayer(Player):
         return self.settings.user_speed * self.speed_factor
 
     def handle_input(self, keys, puck, opponent_goal, scale):
-        boosting = keys[pygame.K_SPACE]
+        boosting = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
         step = self.speed * scale
         if boosting:
             step *= PLAYER_BOOST_MULTIPLIER
@@ -644,6 +674,7 @@ class Goalkeeper(Player):
             puck.x = self.rect.right + puck.radius
         else:
             puck.x = self.rect.left - puck.radius
+        puck.flash_hit()
         return True
 
     def _find_outlet(self, mates, opponents):
