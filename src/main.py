@@ -1914,7 +1914,8 @@ class _PerfOverlay:
     def _show(self):
         self.visible = True
         if self._win is None:
-            self._win = pygame.Window(
+            from pygame._sdl2.video import Window as _Window
+            self._win = _Window(
                 "Perf", size=(self._W, self._H),
                 flags=pygame.NOFRAME,
             )
