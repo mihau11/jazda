@@ -1880,22 +1880,76 @@ def advance(match, keys, owed):
 
 
 class _PerfOverlay:
-    """Rolling on-screen performance readout, toggled with G during play.
+    """Performance readout in its own OS window, toggled with G during play.
 
-    Each metric is an exponential moving average over recent frames so the
-    numbers are readable without flickering.  The overlay sits in the
-    bottom-left corner on a dark background strip so it stays legible over
-    any rink colour.
+    The window is created lazily on first show and destroyed with the match.
+    Closing its title-bar X hides it without quitting the game.  All metrics
+    are EMA-smoothed so the numbers stay readable at high frame rates.
     """
 
-    _SMOOTH = 0.12   # EMA factor — lower = slower/smoother
+    _SMOOTH  = 0.12   # EMA factor
+    _W, _H   = 560, 86
+    _PAD     = 7
+    _BG      = (18, 18, 18)
+    _FG      = ORANGE
+    _FONT_SZ = 15
 
     def __init__(self):
         self.visible = False
+        self._win  = None
+        self._font = None
         self._sim_ms   = 0.0
         self._draw_ms  = 0.0
         self._frame_ms = 16.67
         self._steps    = 1.0
+
+    # ------------------------------------------------------------------ state
+
+    def toggle(self):
+        if self.visible:
+            self._hide()
+        else:
+            self._show()
+
+    def _show(self):
+        self.visible = True
+        if self._win is None:
+            self._win = pygame.Window(
+                "Perf", size=(self._W, self._H),
+                flags=pygame.NOFRAME,
+            )
+            self._font = pygame.font.SysFont('consolas,monospace', self._FONT_SZ)
+        self._win.show()
+
+    def _hide(self):
+        self.visible = False
+        if self._win is not None:
+            self._win.hide()
+
+    def destroy(self):
+        """Call when the game loop exits."""
+        if self._win is not None:
+            self._win.destroy()
+            self._win = None
+
+    # ------------------------------------------------------------------ events
+
+    def handle_event(self, event):
+        """Filter game-loop events; returns True if the event was consumed."""
+        if event.type == pygame.WINDOWCLOSE and self._win is not None:
+            # pygame.WINDOWCLOSE carries a .window attribute (pygame 2.x)
+            try:
+                if event.window == self._win:
+                    self._hide()
+                    return True
+            except AttributeError:
+                # Fallback: any WINDOWCLOSE that is not the main display
+                if pygame.display.get_surface() is not None:
+                    self._hide()
+                    return True
+        return False
+
+    # ------------------------------------------------------------------ data
 
     def record(self, sim_ms, draw_ms, frame_ms, steps):
         a = self._SMOOTH
@@ -1904,36 +1958,46 @@ class _PerfOverlay:
         self._frame_ms += (frame_ms - self._frame_ms) * a
         self._steps    += (steps    - self._steps)    * a
 
-    def draw(self, screen):
-        if not self.visible:
+    # ------------------------------------------------------------------ render
+
+    def update(self):
+        """Redraw the perf window.  No-op when hidden or not yet created."""
+        if not self.visible or self._win is None:
             return
         budget_pct  = self._sim_ms / (MAX_FRAME_WORK * 1000.0) * 100.0
         fps_live    = 1000.0 / max(self._frame_ms, 0.1)
         ms_per_step = self._sim_ms / max(self._steps, 0.5)
         lines = [
-            (f"sim   {self._sim_ms:5.1f} ms   {self._steps:.1f} steps   "
-             f"{ms_per_step:.1f} ms/step   budget {budget_pct:.0f}%"),
+            (f"sim   {self._sim_ms:5.1f} ms"
+             f"   {self._steps:.1f} steps"
+             f"   {ms_per_step:.1f} ms/step"
+             f"   budget {budget_pct:.0f}%"),
             f"draw  {self._draw_ms:5.1f} ms",
             f"frame {self._frame_ms:5.1f} ms   {fps_live:.0f} fps",
         ]
-        font   = scaled_font(FPS_FONT_SIZE)
-        margin = round(FPS_MARGIN * SCALE)
-        lh     = font.get_height()
-        y      = SCREEN_HEIGHT - margin - lh * len(lines)
+        surf = self._win.get_surface()
+        surf.fill(self._BG)
+        y = self._PAD
         for line in lines:
-            surf = font.render(line, True, ORANGE)
-            pygame.draw.rect(
-                screen, (0, 0, 0),
-                (margin - 3, y - 1, surf.get_width() + 6, lh + 2),
-            )
-            screen.blit(surf, (margin, y))
-            y += lh
+            rendered = self._font.render(line, True, self._FG)
+            surf.blit(rendered, (self._PAD, y))
+            y += rendered.get_height() + 2
+        self._win.flip()
 
 
 def game_loop(screen, settings, formation, spectator=False):
     """Play one match. Returns 'QUIT' or 'MENU'."""
     clock = pygame.time.Clock()
     match = Match(settings, formation, spectator)
+    perf = _PerfOverlay()
+    try:
+        return _game_loop_inner(screen, settings, match, spectator, clock, perf)
+    finally:
+        perf.destroy()
+
+
+def _game_loop_inner(screen, settings, match, spectator, clock, perf):
+    """Inner game loop extracted so game_loop can guarantee perf.destroy()."""
     # Only the observer gets to run the clock: there is nobody on the ice to
     # play the game out of time with.
     playback = Playback()
@@ -1941,12 +2005,13 @@ def game_loop(screen, settings, formation, spectator=False):
     show_arrows = False
     order_sel = None   # AI player currently selected for freeze ordering
     owed = 0.0  # simulation time the loop still has to run, in seconds
-    perf = _PerfOverlay()
 
     while True:
         frame_time = clock.tick(RENDER_FPS_CAP) / 1000.0
 
         for event in hydra.events():
+            if perf.handle_event(event):
+                continue
             if event.type == pygame.QUIT:
                 return 'QUIT'
 
@@ -2023,7 +2088,7 @@ def game_loop(screen, settings, formation, spectator=False):
             if event.key == pygame.K_v:
                 show_arrows = not show_arrows
             if event.key == pygame.K_g:
-                perf.visible = not perf.visible
+                perf.toggle()
 
         steps_this_frame = 0
         if paused:
@@ -2057,11 +2122,11 @@ def game_loop(screen, settings, formation, spectator=False):
             draw_playback(screen, playback)
         # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())
-        perf.draw(screen)
         pygame.display.flip()
         draw_ms = (time.perf_counter() - _t_draw) * 1000.0
 
         perf.record(sim_ms, draw_ms, frame_time * 1000.0, steps_this_frame)
+        perf.update()
 
 
 def main():
