@@ -1897,8 +1897,9 @@ class _PerfOverlay:
 
     def __init__(self):
         self.visible = False
-        self._win  = None
-        self._font = None
+        self._win      = None
+        self._renderer = None
+        self._font     = None
         self._sim_ms   = 0.0
         self._draw_ms  = 0.0
         self._frame_ms = 16.67
@@ -1915,11 +1916,9 @@ class _PerfOverlay:
     def _show(self):
         self.visible = True
         if self._win is None:
-            from pygame._sdl2.video import Window as _Window
-            self._win = _Window(
-                "Perf", size=(self._W, self._H),
-                flags=pygame.NOFRAME,
-            )
+            from pygame._sdl2.video import Window as _Window, Renderer as _Renderer
+            self._win = _Window("Perf", size=(self._W, self._H), borderless=True)
+            self._renderer = _Renderer(self._win)
             self._font = pygame.font.SysFont('consolas,monospace', self._FONT_SZ)
         self._win.show()
 
@@ -1931,6 +1930,8 @@ class _PerfOverlay:
     def destroy(self):
         """Call when the game loop exits."""
         if self._win is not None:
+            del self._renderer
+            self._renderer = None
             self._win.destroy()
             self._win = None
 
@@ -1966,6 +1967,7 @@ class _PerfOverlay:
         """Redraw the perf window.  No-op when hidden or not yet created."""
         if not self.visible or self._win is None:
             return
+        from pygame._sdl2.video import Texture as _Texture
         budget_pct  = self._sim_ms / (MAX_FRAME_WORK * 1000.0) * 100.0
         fps_live    = 1000.0 / max(self._frame_ms, 0.1)
         ms_per_step = self._sim_ms / max(self._steps, 0.5)
@@ -1977,14 +1979,18 @@ class _PerfOverlay:
             f"draw  {self._draw_ms:5.1f} ms",
             f"frame {self._frame_ms:5.1f} ms   {fps_live:.0f} fps",
         ]
-        surf = self._win.get_surface()
-        surf.fill(self._BG)
+        ren = self._renderer
+        ren.draw_color = self._BG + (255,)
+        ren.clear()
         y = self._PAD
         for line in lines:
-            rendered = self._font.render(line, True, self._FG)
-            surf.blit(rendered, (self._PAD, y))
-            y += rendered.get_height() + 2
-        self._win.flip()
+            text_surf = self._font.render(line, True, self._FG)
+            tex = _Texture.from_surface(ren, text_surf)
+            w, h = text_surf.get_size()
+            ren.blit(tex, pygame.Rect(self._PAD, y, w, h))
+            del tex
+            y += h + 2
+        ren.present()
 
 
 def game_loop(screen, settings, formation, spectator=False):
