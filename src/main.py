@@ -37,6 +37,7 @@ from config import (
     CHANGE_DESPERATE,
     CHANGE_SAFE_DEPTH,
     MAX_FRAME_WORK,
+    PERF_WINDOW_DEFAULT,
     MIN_FONT_SIZE,
     NETTING,
     ORANGE,
@@ -1991,6 +1992,8 @@ def game_loop(screen, settings, formation, spectator=False):
     clock = pygame.time.Clock()
     match = Match(settings, formation, spectator)
     perf = _PerfOverlay()
+    if PERF_WINDOW_DEFAULT:
+        perf.toggle()
     try:
         return _game_loop_inner(screen, settings, match, spectator, clock, perf)
     finally:

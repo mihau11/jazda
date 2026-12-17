@@ -8,8 +8,8 @@ settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 300
-SCREEN_HEIGHT = 200
+SCREEN_WIDTH = 1280
+SCREEN_HEIGHT = 72
 
 # Length of a simulation step, and the unit every speed below is written in.
 # This is *not* a frame-rate limit: raising it shrinks the step, so the same
@@ -59,6 +59,11 @@ SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
 
 MIN_FONT_SIZE = 12
 TEXT_MARGIN = 0.04   # fraction of the width kept clear on each side
+
+# --- Debug -----------------------------------------------------------------
+# Set to True to open the performance window automatically when a match starts.
+# Press G at any time to toggle it. Set False to keep it off by default.
+PERF_WINDOW_DEFAULT = True
 LINE_SPACING = 1.25  # multiple of a line's height between stacked lines
 FPS_FONT_SIZE = 26   # design size of the frame-rate readout
 FPS_MARGIN = 6       # design distance of the readout from the top-left corner
@@ -157,6 +162,8 @@ CONTACT_GRACE = 0.15             # seconds a striker ignores puck collisions
 ARRIVAL_TOLERANCE = scale_px(2.0)   # distance at which a target is reached
 PREDICTION_STEPS = 240           # frames a goalie looks ahead
 PUCK_STALL_SPEED = scale_px(0.75)   # below this the puck counts as stopped
+FLASH_DURATION = 0.22               # seconds a hit flash stays visible
+FLASH_RADIUS = scale_px(22.0)       # outer radius of the flash ring at its peak
 PUCK_STALL_TIMEOUT = 3.0         # seconds of stalling before a new face-off
 FACE_OFF_DELAY_RANGE = (1.0, 3.0)
 FACE_OFF_WINDOW = 0.5            # reaction window once the puck turns red
@@ -209,9 +216,9 @@ OUTLET_MIN_RANGE = scale_px(120)    # closer than this and a clearance is wasted
 # aiming error on passes and shots, the chance of picking a suboptimal play,
 # and the precision with which off-puck skaters hold their lanes. All given
 # for skill 1 (worst) and skill 10 (best).
-AI_SKILL = 7
-AI_REACTION_RANGE = (2.00, 0.03)     # seconds between decisions
-AI_AIM_NOISE_RANGE = (1.50, 0.01)    # radians of aiming error (std dev)
+AI_SKILL = 10
+AI_REACTION_RANGE = (2.00, 0.016)     # seconds between decisions
+AI_AIM_NOISE_RANGE = (1.50, 0.1)    # radians of aiming error (std dev)
 AI_MISTAKE_RANGE = (0.85, 0.00)      # chance of passing up the best play
 # How far off their ideal position off-puck skaters can wander at skill 1.
 AI_POSITIONING_NOISE = SCREEN_HEIGHT * 0.18
