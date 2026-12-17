@@ -1845,7 +1845,7 @@ class Playback:
 
 
 def advance(match, keys, owed):
-    """Run whole fixed steps out of ``owed`` seconds; return what is left over.
+    """Run whole fixed steps out of ``owed`` seconds; return ``(owed, steps)``.
 
     One step per reference frame of simulation time owed. Stepping the
     simulation rather than stretching a single update by the frame time is
@@ -1861,17 +1861,73 @@ def advance(match, keys, owed):
     that runs out. A window drag, a breakpoint and a speed beyond the
     machine's reach are then all the same thing, handled the same way: the
     window keeps answering, and the match runs as fast as it can be run.
+
+    The second return value is how many steps actually ran; the perf overlay
+    uses it to show steps-per-frame.
     """
     deadline = time.perf_counter() + MAX_FRAME_WORK
+    steps = 0
     while owed >= FIXED_STEP:
         # The match clock is the simulation's own: it moves a step at a time,
         # here, and nowhere else. Everything timed in the game is timed by it.
         gameclock.tick(FIXED_STEP)
         match.update(keys, 1.0)
         owed -= FIXED_STEP
+        steps += 1
         if time.perf_counter() >= deadline:
-            return 0.0
-    return owed
+            return 0.0, steps
+    return owed, steps
+
+
+class _PerfOverlay:
+    """Rolling on-screen performance readout, toggled with G during play.
+
+    Each metric is an exponential moving average over recent frames so the
+    numbers are readable without flickering.  The overlay sits in the
+    bottom-left corner on a dark background strip so it stays legible over
+    any rink colour.
+    """
+
+    _SMOOTH = 0.12   # EMA factor — lower = slower/smoother
+
+    def __init__(self):
+        self.visible = False
+        self._sim_ms   = 0.0
+        self._draw_ms  = 0.0
+        self._frame_ms = 16.67
+        self._steps    = 1.0
+
+    def record(self, sim_ms, draw_ms, frame_ms, steps):
+        a = self._SMOOTH
+        self._sim_ms   += (sim_ms   - self._sim_ms)   * a
+        self._draw_ms  += (draw_ms  - self._draw_ms)  * a
+        self._frame_ms += (frame_ms - self._frame_ms) * a
+        self._steps    += (steps    - self._steps)    * a
+
+    def draw(self, screen):
+        if not self.visible:
+            return
+        budget_pct  = self._sim_ms / (MAX_FRAME_WORK * 1000.0) * 100.0
+        fps_live    = 1000.0 / max(self._frame_ms, 0.1)
+        ms_per_step = self._sim_ms / max(self._steps, 0.5)
+        lines = [
+            (f"sim   {self._sim_ms:5.1f} ms   {self._steps:.1f} steps   "
+             f"{ms_per_step:.1f} ms/step   budget {budget_pct:.0f}%"),
+            f"draw  {self._draw_ms:5.1f} ms",
+            f"frame {self._frame_ms:5.1f} ms   {fps_live:.0f} fps",
+        ]
+        font   = scaled_font(FPS_FONT_SIZE)
+        margin = round(FPS_MARGIN * SCALE)
+        lh     = font.get_height()
+        y      = SCREEN_HEIGHT - margin - lh * len(lines)
+        for line in lines:
+            surf = font.render(line, True, ORANGE)
+            pygame.draw.rect(
+                screen, (0, 0, 0),
+                (margin - 3, y - 1, surf.get_width() + 6, lh + 2),
+            )
+            screen.blit(surf, (margin, y))
+            y += lh
 
 
 def game_loop(screen, settings, formation, spectator=False):
@@ -1885,6 +1941,7 @@ def game_loop(screen, settings, formation, spectator=False):
     show_arrows = False
     order_sel = None   # AI player currently selected for freeze ordering
     owed = 0.0  # simulation time the loop still has to run, in seconds
+    perf = _PerfOverlay()
 
     while True:
         frame_time = clock.tick(RENDER_FPS_CAP) / 1000.0
@@ -1965,21 +2022,28 @@ def game_loop(screen, settings, formation, spectator=False):
 
             if event.key == pygame.K_v:
                 show_arrows = not show_arrows
+            if event.key == pygame.K_g:
+                perf.visible = not perf.visible
 
+        steps_this_frame = 0
         if paused:
             # A pause owes the simulation nothing; resuming must not fast-forward.
             owed = 0.0
+            sim_ms = 0.0
         else:
             # A frozen observer buys no simulation time, so the match stands
             # still while the loop keeps drawing it.
             speed = 1.0 if playback is None else playback.speed
             ran = gameclock.now()
-            owed = advance(match, pygame.key.get_pressed(),
-                           owed + frame_time * speed)
+            _t_sim = time.perf_counter()
+            owed, steps_this_frame = advance(match, pygame.key.get_pressed(),
+                                             owed + frame_time * speed)
+            sim_ms = (time.perf_counter() - _t_sim) * 1000.0
             if playback is not None:
                 playback.measure(gameclock.now() - ran, frame_time)
 
         # The world first, overlays on top, a single flip per frame.
+        _t_draw = time.perf_counter()
         match.draw(screen)
         if show_arrows and not match.finished:
             draw_intent_arrows(screen, match)
@@ -1993,7 +2057,11 @@ def game_loop(screen, settings, formation, spectator=False):
             draw_playback(screen, playback)
         # Last, so an overlay does not dim the readout.
         draw_fps(screen, clock.get_fps())
+        perf.draw(screen)
         pygame.display.flip()
+        draw_ms = (time.perf_counter() - _t_draw) * 1000.0
+
+        perf.record(sim_ms, draw_ms, frame_time * 1000.0, steps_this_frame)
 
 
 def main():
