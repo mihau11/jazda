@@ -8,8 +8,8 @@ settings menu stay easy to reason about.
 """
 
 # --- Screen and timing -----------------------------------------------------
-SCREEN_WIDTH = 1280
-SCREEN_HEIGHT = 72
+SCREEN_WIDTH = 400
+SCREEN_HEIGHT = 400
 
 # Length of a simulation step, and the unit every speed below is written in.
 # This is *not* a frame-rate limit: raising it shrinks the step, so the same
@@ -59,11 +59,6 @@ SCALE = SCREEN_HEIGHT / DESIGN_HEIGHT
 
 MIN_FONT_SIZE = 12
 TEXT_MARGIN = 0.04   # fraction of the width kept clear on each side
-
-# --- Debug -----------------------------------------------------------------
-# Set to True to open the performance window automatically when a match starts.
-# Press G at any time to toggle it. Set False to keep it off by default.
-PERF_WINDOW_DEFAULT = True
 LINE_SPACING = 1.25  # multiple of a line's height between stacked lines
 FPS_FONT_SIZE = 26   # design size of the frame-rate readout
 FPS_MARGIN = 6       # design distance of the readout from the top-left corner
@@ -142,7 +137,7 @@ PLAYER_RADIUS = scale_int(20)
 PLAYER_SPEED = scale_int(8)
 AI_SPEED = scale_int(6)
 GOALKEEPER_HEIGHT = scale_int(50)
-SCORE_LIMIT = 5          # goals needed to win; adjustable in the settings menu
+SCORE_LIMIT = 0      # goals needed to win; 0 = no limit (adjustable in settings)
 
 # --- Behaviour -------------------------------------------------------------
 PLAYER_BOOST_MULTIPLIER = 2.0
@@ -469,7 +464,8 @@ SETTINGS_SPEC = (
     ("Auto Sub", 'auto_sub', (0, 3), _auto_sub_label),
     ("Time Limit", 'time_limit', (0, 20), _time_limit_label),
     ("Jersey Numbers", 'show_numbers', (0, 1), _on_off),
-    ("Score Limit", 'score_limit', (1, 20)),
+    ("Score Limit", 'score_limit', (0, 20),
+     lambda v: "Off" if v == 0 else str(v)),
 )
 
 SETTINGS_RANGES = {row[1]: row[2] for row in SETTINGS_SPEC}

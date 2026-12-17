@@ -5,6 +5,7 @@ import sys
 import time  # the loop's own scheduling only; the game keeps gameclock
 
 import pygame
+from pygame._sdl2.video import Window as _SDLWindow, Renderer as _SDLRenderer, Texture as _SDLTexture
 
 import gameclock
 import fields as _fields
@@ -692,7 +693,7 @@ class Match:
         self.event_log.record_goal(scoring_team, self.puck.x, self.puck.y,
                                    self._snap())
 
-        if max(self.user_score, self.ai_score) >= self.settings.score_limit:
+        if self.settings.score_limit and max(self.user_score, self.ai_score) >= self.settings.score_limit:
             self._stalled_since = None
             self.state = 'GAME_OVER'
         else:
@@ -1206,6 +1207,204 @@ def _change_size(rows, room, span, lines):
         else:
             hi = mid - 1
     return lo
+
+
+# --- separate stats window -------------------------------------------------
+# A resizable second window showing live per-player stats.  T opens/closes it.
+
+_SW_BG       = ( 28,  32,  42)   # dark navy background
+_SW_HDR      = ( 50,  56,  72)   # section heading row tint
+_SW_USER_ROW = ( 28,  40,  70)   # user-team player rows
+_SW_AI_ROW   = ( 60,  28,  28)   # ai-team player rows
+_SW_TOTAL    = ( 44,  48,  60)   # totals row tint
+
+# Same columns as the in-game panel, with an extra SOG% (shot efficiency)
+# for skaters and kept SV for goalies.  The window adds team totals rows and
+# a live score/time header that the full-screen panel does not have.
+_STATS_WIN_COLS = (
+    # (header, getter(profile, stat), right_align)
+    ('POS',  lambda p, s: p.label,                                        False),
+    ('#',    lambda p, s: f"#{p.number}",                                 True),
+    ('Name', lambda p, s: p.name[:14],                                    False),
+    ('TOI',  lambda p, s: _fmt_toi(s.toi),                               True),
+    ('G',    lambda p, s: str(s.goals),                                   True),
+    ('A',    lambda p, s: str(s.assists),                                 True),
+    ('PTS',  lambda p, s: str(s.points),                                  True),
+    ('+/-',  lambda p, s: (f"{s.plus_minus:+d}" if s.plus_minus else "0"), True),
+    ('SOG',  lambda p, s: str(s.shots),                                   True),
+    ('SV',   lambda p, s: str(s.saves),                                   True),
+)
+
+
+class StatsWindow:
+    """Separate resizable pygame.Window that shows live per-player stats."""
+
+    DEFAULT_W  = 740
+    DEFAULT_H  = 500
+    MIN_FONT   = 8
+    IDEAL_FONT = 20
+
+    def __init__(self):
+        self._win = _SDLWindow(
+            "Stats",
+            size=(self.DEFAULT_W, self.DEFAULT_H),
+            resizable=True,
+        )
+        self._renderer = _SDLRenderer(self._win)
+        self._surf = None   # CPU surface, recreated only on resize
+        self.alive = True
+
+    # ------------------------------------------------------------------
+    def handle_event(self, event):
+        """Return True when this event belonged to this window."""
+        if not self.alive:
+            return False
+        if event.type == pygame.WINDOWCLOSE:
+            win = getattr(event, 'window', None)
+            if win is not None and win.id == self._win.id:
+                self.close()
+                return True
+        return False
+
+    def close(self):
+        if self.alive:
+            self._win.destroy()
+            self.alive = False
+
+    # ------------------------------------------------------------------
+    def draw(self, match):
+        if not self.alive:
+            return
+        try:
+            w, h = self._win.size
+            if self._surf is None or self._surf.get_size() != (w, h):
+                self._surf = pygame.Surface((w, h))
+            self._surf.fill(_SW_BG)
+            self._draw_all(self._surf, w, h, match)
+            tex = _SDLTexture.from_surface(self._renderer, self._surf)
+            self._renderer.clear()
+            self._renderer.blit(tex, pygame.Rect(0, 0, w, h))
+            self._renderer.present()
+        except pygame.error:
+            self.alive = False
+
+    # ------------------------------------------------------------------
+    def _draw_all(self, surf, w, h, match):
+        margin = max(6, w // 80)
+
+        # Score / time header
+        hdr_font = get_font(max(self.MIN_FONT, h // 14))
+        limit = match.settings.time_limit * 60
+        if limit > 0:
+            remaining = max(0, limit - match._play_time)
+            t = int(remaining)
+            time_str = f"{t // 60}:{t % 60:02d}"
+        else:
+            t = int(match._play_time)
+            time_str = f"{t // 60}:{t % 60:02d}"
+        hdr_text = f"{match.user_score}  -  {match.ai_score}     {time_str}"
+        hdr_surf = hdr_font.render(hdr_text, True, ORANGE)
+        surf.blit(hdr_surf, (w // 2 - hdr_surf.get_width() // 2, margin))
+        y = margin + hdr_surf.get_height() + margin
+
+        user_rows, ai_rows = match.game_stats.by_team(
+            match.rosters['user'], match.rosters['ai'])
+        all_rows = user_rows + ai_rows
+
+        if not all_rows:
+            msg = get_font(max(self.MIN_FONT, h // 20)).render(
+                "No stats yet", True, DIM)
+            surf.blit(msg, (w // 2 - msg.get_width() // 2, h // 2))
+            return
+
+        # Choose the largest font that fits both width and height.
+        # Budget: 2 section headings + 2 col-header rows + all players + 2 totals rows
+        total_rows = 2 + 2 + len(all_rows) + 2
+        avail_h = h - y - margin
+        step_h = avail_h / max(total_rows, 1)
+        size = max(self.MIN_FONT, min(self.IDEAL_FONT, int(step_h * 0.80)))
+        room = w - 2 * margin
+        while size > self.MIN_FONT:
+            font = get_font(size)
+            ws, gap = self._col_widths(font, all_rows)
+            if sum(ws) + gap * (len(ws) - 1) <= room:
+                break
+            size -= 1
+        font = get_font(size)
+        ws, gap = self._col_widths(font, all_rows)
+        line_h = max(step_h, font.get_height() + 2)
+
+        team_user = "BLUE TEAM" if match.spectator else "YOUR TEAM"
+        team_ai   = "RED TEAM"  if match.spectator else "OPPONENT"
+        y = self._draw_section(surf, font, y, margin, line_h, ws, gap,
+                               team_user, user_rows, _SW_USER_ROW)
+        self._draw_section(surf, font, y, margin, line_h, ws, gap,
+                           team_ai, ai_rows, _SW_AI_ROW)
+
+    def _col_widths(self, font, all_rows):
+        gap = max(4, font.size("  ")[0])
+        totals = self._totals(all_rows)
+        ws = []
+        for i, (hdr, getter, _) in enumerate(_STATS_WIN_COLS):
+            cells = [hdr, totals[i]] + [getter(p, s) for p, s in all_rows]
+            ws.append(max(font.size(c)[0] for c in cells))
+        return ws, gap
+
+    def _draw_section(self, surf, font, y, margin, line_h, ws, gap,
+                      heading, rows, row_tint):
+        sw = surf.get_width()
+
+        # Section heading bar
+        pygame.draw.rect(surf, _SW_HDR, (0, int(y), sw, int(line_h)))
+        h_surf = font.render(heading, True, ORANGE)
+        surf.blit(h_surf, (margin, int(y + (line_h - h_surf.get_height()) / 2)))
+        y += line_h
+
+        if not rows:
+            nb = font.render("nobody", True, DIM)
+            surf.blit(nb, (margin, int(y)))
+            return y + line_h * 2
+
+        # Column-header row
+        hdrs = [hdr for hdr, _, _ in _STATS_WIN_COLS]
+        self._draw_row(surf, font, margin, y, ws, gap, hdrs, DIM)
+        y += line_h
+
+        # Player rows
+        for profile, stat in rows:
+            pygame.draw.rect(surf, row_tint, (0, int(y), sw, int(line_h) - 1))
+            cells = [getter(profile, stat) for _, getter, _ in _STATS_WIN_COLS]
+            self._draw_row(surf, font, margin, y, ws, gap, cells, WHITE)
+            y += line_h
+
+        # Totals row
+        pygame.draw.rect(surf, _SW_TOTAL, (0, int(y), sw, int(line_h) - 1))
+        self._draw_row(surf, font, margin, y, ws, gap, self._totals(rows), ORANGE)
+        y += line_h
+
+        return y + 4   # small gap between sections
+
+    def _draw_row(self, surf, font, margin, y, ws, gap, cells, color):
+        x = margin
+        for (_, _, right), w, cell in zip(_STATS_WIN_COLS, ws, cells):
+            cs = font.render(cell, True, color)
+            cx = x + w - cs.get_width() if right else x
+            surf.blit(cs, (int(cx), int(y + 1)))
+            x += w + gap
+
+    @staticmethod
+    def _totals(rows):
+        total_toi = sum(s.toi    for _, s in rows)
+        total_g   = sum(s.goals  for _, s in rows)
+        total_a   = sum(s.assists for _, s in rows)
+        total_pts = sum(s.points for _, s in rows)
+        total_sog = sum(s.shots  for _, s in rows)
+        total_sv  = sum(s.saves  for _, s in rows)
+        return ['', '', 'TOTALS',
+                _fmt_toi(total_toi),
+                str(total_g), str(total_a), str(total_pts),
+                '',                      # +/- is not meaningful as a sum
+                str(total_sog), str(total_sv)]
 
 
 # --- stats panel -----------------------------------------------------------
@@ -1840,7 +2039,7 @@ def draw_pause_overlay(screen, spectator=False):
         for line in (SPECTATOR_CONTROLS if spectator else CONTROLS)
     ], center=0.50, gap=1.5)
     draw_block(screen, [
-        (40, "P resume - C lines - V arrows - G field - S settings - T stats - E log - M menu", ORANGE),
+        (40, "P resume - C lines - V arrows - G field - S settings - T stats window - E log - M menu", ORANGE),
     ], center=0.82)
 
 
@@ -1860,7 +2059,7 @@ def draw_game_over_overlay(screen, match):
     if highlights:
         draw_block(screen, [(28, line, WHITE) for line in highlights],
                    center=0.55, gap=1.5)
-    draw_block(screen, [(45, "ENTER for the menu - T stats - E log - ESC to quit", ORANGE)],
+    draw_block(screen, [(45, "ENTER for the menu - T stats window - E log - ESC to quit", ORANGE)],
                center=0.82)
 
 
@@ -2000,6 +2199,7 @@ def game_loop(screen, settings, formation, spectator=False):
     show_field  = False   # G: potential-field visualisation mode
     field_player = None   # which player's field is being shown
     order_sel = None   # AI player currently selected for freeze ordering
+    stats_win = None   # separate stats window; None when closed
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
     # --- perf tracking ---
@@ -2018,7 +2218,11 @@ def game_loop(screen, settings, formation, spectator=False):
 
         for event in hydra.events():
             if event.type == pygame.QUIT:
+                if stats_win is not None:
+                    stats_win.close()
                 return 'QUIT'
+            if stats_win is not None and stats_win.handle_event(event):
+                continue
 
             # Freeze-mode order editor — mouse input only while frozen.
             if (event.type == pygame.MOUSEBUTTONDOWN
@@ -2062,12 +2266,13 @@ def game_loop(screen, settings, formation, spectator=False):
 
             if match.finished:
                 if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_m):
+                    if stats_win is not None:
+                        stats_win.close()
                     return 'MENU'
                 if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                    if stats_win is not None:
+                        stats_win.close()
                     return 'QUIT'
-                if event.key == pygame.K_t:
-                    if not show_stats_panel(screen, match):
-                        return 'QUIT'
                 if event.key == pygame.K_e:
                     if not show_event_log(screen, match):
                         return 'QUIT'
@@ -2076,15 +2281,14 @@ def game_loop(screen, settings, formation, spectator=False):
                 if not paused:
                     match.restart_face_off()
             elif paused and event.key == pygame.K_m:
+                if stats_win is not None:
+                    stats_win.close()
                 return 'MENU'
             elif paused and event.key == pygame.K_s:
                 if not show_settings_menu(screen, settings):
                     return 'QUIT'
             elif paused and event.key == pygame.K_c:
                 if not show_change_menu(screen, match):
-                    return 'QUIT'
-            elif paused and event.key == pygame.K_t:
-                if not show_stats_panel(screen, match):
                     return 'QUIT'
             elif paused and event.key == pygame.K_e:
                 if not show_event_log(screen, match):
@@ -2109,6 +2313,12 @@ def game_loop(screen, settings, formation, spectator=False):
                     # Auto-select first AI skater so the mode is immediately useful.
                     field_player = next(
                         (s for s in match.skaters if s.ai_controlled), match.skaters[0])
+            if event.key == pygame.K_t:
+                if stats_win is None or not stats_win.alive:
+                    stats_win = StatsWindow()
+                else:
+                    stats_win.close()
+                    stats_win = None
 
         if paused:
             owed = 0.0
@@ -2142,6 +2352,11 @@ def game_loop(screen, settings, formation, spectator=False):
         draw_fps(screen, clock.get_fps())
         pygame.display.flip()
         _pt_render_ms += (time.perf_counter() - _t0) * 1000.0
+        if stats_win is not None:
+            if stats_win.alive:
+                stats_win.draw(match)
+            else:
+                stats_win = None
 
         now_t = time.perf_counter()
         if now_t >= _pt_next and _pt_frames > 0:
