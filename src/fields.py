@@ -17,7 +17,7 @@ yields ground and a support skater fans away from crowded space.
 
 import math
 
-from config import scale_px
+from config import ARRIVAL_TOLERANCE, scale_px
 
 # Role name strings — mirrored from tactics.py to avoid a circular import.
 _CHASE       = 'chase'
@@ -27,30 +27,48 @@ _BLOCK       = 'block'
 _MARK        = 'mark'
 
 # --- Tuning -----------------------------------------------------------------
-# Target-slot attraction.  Linear (not inverse-square) so a distant target
-# always pulls with full authority — the skater never stalls mid-rink.
-_TARGET_WEIGHT = 1.0
+# Target-slot attraction.  Raised above 1.0 so a surrounded skater still
+# makes meaningful progress toward its slot.
+_TARGET_WEIGHT = 1.6
+
+# Arrival zone: repulsions are scaled down as the skater closes on its target
+# so it lands cleanly instead of circling the destination.  At zero distance
+# from the target, repulsions are at _ARRIVAL_FLOOR of their normal strength.
+_ARRIVAL_ZONE  = scale_px(80)   # distance at which damping starts
+_ARRIVAL_FLOOR = 0.08           # minimum repulsion fraction at the target
 
 # Teammate repulsion.  Quadratic falloff; zero beyond the bubble radius.
-_MATE_BUBBLE = scale_px(72)     # repulsion fades to zero at this distance
-_MATE_PEAK   = 0.55             # fraction of budget at zero separation
+_MATE_BUBBLE = scale_px(68)     # repulsion fades to zero at this distance
+_MATE_PEAK   = 0.50             # fraction of budget at zero separation
 
 # Opponent pressure.  Attackers dodge; defenders lean in slightly.
-_OPP_BUBBLE  = scale_px(52)     # effective range
-_EVADE_PEAK  = 0.30             # attacker evade peak fraction
-_PRESS_PEAK  = 0.20             # defender lean-in peak (adds to target pull)
+_OPP_BUBBLE  = scale_px(48)     # effective range
+_EVADE_PEAK  = 0.28             # attacker evade peak fraction
+_PRESS_PEAK  = 0.18             # defender lean-in peak (adds to target pull)
 
 # Puck pull.  Weak ambient draw so off-puck skaters stay oriented to the play.
-_PUCK_BUBBLE = scale_px(130)
-_PUCK_PEAK   = 0.12
+_PUCK_BUBBLE = scale_px(120)
+_PUCK_PEAK   = 0.10
 
 # Roles that lean toward opponents rather than away.
 _PRESS_ROLES = frozenset({_REAR_GUARD, _PARTNER, _BLOCK, _MARK})
 
 # The chaser must reach the puck; it barely yields to pressure.
-_CHASE_EVADE_SCALE = 0.15
+_CHASE_EVADE_SCALE = 0.12
 
 _EPS = 1e-6
+
+
+def _arrival_repulsion_scale(slot_dist):
+    """Repulsion multiplier: 1.0 far from target, _ARRIVAL_FLOOR at the slot.
+
+    Fading repulsions near the destination is what prevents the skater from
+    circling its slot forever and what kills the jitter at close range.
+    """
+    if slot_dist >= _ARRIVAL_ZONE:
+        return 1.0
+    t = slot_dist / _ARRIVAL_ZONE           # 0 at target, 1 at zone edge
+    return _ARRIVAL_FLOOR + (1.0 - _ARRIVAL_FLOOR) * t
 
 
 # --- Internal helpers -------------------------------------------------------
@@ -89,23 +107,28 @@ def move_direction(player, target, puck, teammates, opponents, role):
     Returns (0, 0) when the skater is already at its target and all field
     forces cancel.  The caller multiplies by ``speed * speed_factor * scale``.
     """
-    fx, fy = 0.0, 0.0
-
-    # 1. Target-slot attraction — always present, full weight.
     tx, ty = target
     slot_dx = tx - player.x
     slot_dy = ty - player.y
     slot_dist = math.hypot(slot_dx, slot_dy)
-    if slot_dist > _EPS:
-        fx += (slot_dx / slot_dist) * _TARGET_WEIGHT
-        fy += (slot_dy / slot_dist) * _TARGET_WEIGHT
+
+    # Already there: stop moving so we don't oscillate around the destination.
+    if slot_dist <= ARRIVAL_TOLERANCE:
+        return 0.0, 0.0
+
+    # Repulsions are dampened the closer the skater is to its target slot, so
+    # it reaches the destination cleanly instead of being pushed past it.
+    rep_scale = _arrival_repulsion_scale(slot_dist)
+
+    fx = (slot_dx / slot_dist) * _TARGET_WEIGHT
+    fy = (slot_dy / slot_dist) * _TARGET_WEIGHT
 
     # 2. Teammate repulsion — spread the line out without crowding.
     for mate in teammates:
         if mate is player:
             continue
         fx, fy = _repel(fx, fy, player.x, player.y,
-                        mate.x, mate.y, _MATE_BUBBLE, _MATE_PEAK)
+                        mate.x, mate.y, _MATE_BUBBLE, _MATE_PEAK * rep_scale)
 
     # 3. Opponent pressure — role-dependent sign.
     if role == _CHASE:
@@ -113,22 +136,22 @@ def move_direction(player, target, puck, teammates, opponents, role):
         for opp in opponents:
             fx, fy = _repel(fx, fy, player.x, player.y,
                             opp.x, opp.y, _OPP_BUBBLE,
-                            _EVADE_PEAK * _CHASE_EVADE_SCALE)
+                            _EVADE_PEAK * _CHASE_EVADE_SCALE * rep_scale)
     elif role in _PRESS_ROLES:
-        # Defender leans toward opponents in its bubble (body-on-body coverage),
-        # but only inside the bubble: beyond it the target slot still wins.
+        # Defender leans toward opponents in its bubble (body-on-body coverage).
+        # Arrival damping still applies so it doesn't overshoot into its man.
         for opp in opponents:
             fx, fy = _attract(fx, fy, player.x, player.y,
-                              opp.x, opp.y, _OPP_BUBBLE, _PRESS_PEAK)
+                              opp.x, opp.y, _OPP_BUBBLE, _PRESS_PEAK * rep_scale)
     else:
         # Support / trailer / high: evade opponents to find open ice.
         for opp in opponents:
             fx, fy = _repel(fx, fy, player.x, player.y,
-                            opp.x, opp.y, _OPP_BUBBLE, _EVADE_PEAK)
+                            opp.x, opp.y, _OPP_BUBBLE, _EVADE_PEAK * rep_scale)
 
-    # 4. Weak puck pull — everyone faces the play.
+    # 4. Weak puck pull — everyone stays oriented to the play.
     fx, fy = _attract(fx, fy, player.x, player.y,
-                      puck.x, puck.y, _PUCK_BUBBLE, _PUCK_PEAK)
+                      puck.x, puck.y, _PUCK_BUBBLE, _PUCK_PEAK * rep_scale)
 
     # Normalize to a unit vector.
     mag = math.hypot(fx, fy)
