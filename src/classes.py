@@ -11,6 +11,7 @@ import random
 import pygame
 
 import gameclock
+import fields as _fields
 from config import (
     AI_GOALIE_NOISE,
     AI_REACTION_RANGE,
@@ -19,6 +20,8 @@ from config import (
     BLACK,
     BLUE,
     CONTACT_GRACE,
+    FLASH_DURATION,
+    FLASH_RADIUS,
     FACE_OFF_DELAY_RANGE,
     FACE_OFF_WINDOW,
     GOALKEEPER_CLEAR_ANGLE,
@@ -134,6 +137,22 @@ def simulate_puck(puck, steps):
             return
 
 
+class PlayerOrder:
+    """A freeze-time command: skate somewhere and optionally strike the puck.
+
+    If ``move_to`` is None the player holds position and waits for the puck.
+    If ``shoot_aim`` is None the player ignores the puck while moving.
+    The order is consumed once the player arrives (move orders) or strikes
+    (shoot-only orders).
+    """
+
+    __slots__ = ('move_to', 'shoot_aim')
+
+    def __init__(self, move_to, shoot_aim=None):
+        self.move_to = move_to      # (x, y) destination, or None to stay put
+        self.shoot_aim = shoot_aim  # (x, y) aim target for puck, or None
+
+
 class Puck:
     def __init__(self, settings, x=None, y=None):
         self.settings = settings
@@ -144,6 +163,9 @@ class Puck:
                    SCREEN_HEIGHT // 2 if y is None else y)
         self.dx = 0.0
         self.dy = 0.0
+        self._flash_time = -math.inf
+        self._flash_x = 0.0
+        self._flash_y = 0.0
         self.launch()
 
     @property
@@ -201,6 +223,30 @@ class Puck:
         self.dy = 0.0
         self.color = BLACK
 
+    def flash_hit(self):
+        """Record a hit at the puck's current position for the flash effect."""
+        self._flash_time = gameclock.now()
+        self._flash_x = self.x
+        self._flash_y = self.y
+
+    def draw_flash(self, screen):
+        """Expanding ring that fades out after a hit."""
+        age = gameclock.now() - self._flash_time
+        if age >= FLASH_DURATION:
+            return
+        t = age / FLASH_DURATION          # 0 = fresh, 1 = gone
+        brightness = int(230 * (1.0 - t))
+        radius = int(self.radius + (FLASH_RADIUS - self.radius) * t)
+        width = max(1, round(4 * (1.0 - t * 0.6)))
+        size = radius * 2 + 4
+        surf = pygame.Surface((size, size))
+        surf.fill((0, 0, 0))
+        pygame.draw.circle(surf, (brightness, brightness, 0),
+                           (size // 2, size // 2), radius, width)
+        screen.blit(surf, (int(self._flash_x) - size // 2,
+                           int(self._flash_y) - size // 2),
+                    special_flags=pygame.BLEND_ADD)
+
     def draw(self, screen):
         pygame.draw.circle(screen, self.color, (int(self.x), int(self.y)), self.radius)
 
@@ -231,6 +277,8 @@ class Player:
         self.vy = 0.0
         self._prev_x = x
         self._prev_y = y
+        # Manual orders queued during freeze; executed FIFO.
+        self.order_queue = []
 
     @property
     def radius(self):
@@ -258,6 +306,7 @@ class Player:
         puck.dx = dx * speed_multiplier
         puck.dy = dy * speed_multiplier
         self.last_strike_time = gameclock.now()
+        puck.flash_hit()
         return True
 
     def strike_toward(self, puck, x, y, speed_factor=1.0):
@@ -524,9 +573,13 @@ class AIPlayer(Player):
         """
         return self.settings.ai_speed * self.speed_factor
 
-    def update(self, puck, directive, scale):
+    def update(self, puck, directive, teammates, opponents, scale):
         self.role = directive.role
-        self.move_toward(*directive.target, self.speed * directive.speed_factor * scale)
+        step = self.speed * directive.speed_factor * scale
+        dx, dy = _fields.move_direction(
+            self, directive.target, puck, teammates, opponents, directive.role)
+        self.x += dx * step
+        self.y += dy * step
         self.clamp_to_field()
         if directive.aim is not None:
             self.strike_toward(puck, *directive.aim, directive.power)
@@ -644,6 +697,7 @@ class Goalkeeper(Player):
             puck.x = self.rect.right + puck.radius
         else:
             puck.x = self.rect.left - puck.radius
+        puck.flash_hit()
         return True
 
     def _find_outlet(self, mates, opponents):
