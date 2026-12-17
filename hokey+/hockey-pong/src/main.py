@@ -8,7 +8,7 @@ import pygame
 
 import gameclock
 import hydra
-from classes import AIPlayer, FaceOff, Goalkeeper, Puck, UserPlayer
+from classes import AIPlayer, FaceOff, Goalkeeper, PlayerOrder, Puck, UserPlayer
 from config import (
     AI_GOAL_LINE,
     AI_GOAL_POS,
@@ -574,6 +574,22 @@ class Match:
         return min(players,
                    key=lambda player: math.dist((player.x, player.y), goal))
 
+    def _execute_order(self, player, puck, scale):
+        """Drive ``player`` by its first manual order and pop it when done."""
+        order = player.order_queue[0]
+        player.role = 'order'
+        dest = order.move_to if order.move_to is not None else (player.x, player.y)
+        arrived = player.move_toward(*dest, player.speed * scale)
+        player.clamp_to_field()
+        struck = False
+        if order.shoot_aim is not None:
+            struck = bool(player.strike_toward(puck, *order.shoot_aim))
+        # Advance the queue when the order is fulfilled.
+        if order.move_to is not None and arrived:
+            player.order_queue.pop(0)
+        elif order.move_to is None and struck:
+            player.order_queue.pop(0)
+
     def _update_play(self, keys, scale):
         self._play_time += FIXED_STEP
         limit = self.settings.time_limit * 60
@@ -594,9 +610,15 @@ class Match:
         if self.user_player is not None:
             self.user_player.handle_input(keys, self.puck, AI_GOAL_POS, scale)
         for player in self.ai_players:
-            player.update(self.puck, ai_plan[player], scale)
+            if player.order_queue:
+                self._execute_order(player, self.puck, scale)
+            else:
+                player.update(self.puck, ai_plan[player], scale)
         for player in self.user_mates:
-            player.update(self.puck, user_plan[player], scale)
+            if player.order_queue:
+                self._execute_order(player, self.puck, scale)
+            else:
+                player.update(self.puck, user_plan[player], scale)
 
         # Record shots before puck.move alters the velocity set by strike().
         for player in self.skaters:
@@ -1487,6 +1509,62 @@ def draw_intent_arrows(screen, match):
     screen.blit(_ARROW_SURF, (0, 0))
 
 
+_ORDER_COLOR_USER = (100, 180, 255)
+_ORDER_COLOR_AI   = (255, 140,  80)
+_ORDER_DEST_R = 8
+
+
+def _pick_ai_player(skaters, mx, my, threshold):
+    """Nearest AI-controlled skater within ``threshold`` pixels, or None."""
+    best, best_d = None, threshold
+    for s in skaters:
+        if not s.ai_controlled:
+            continue
+        d = math.hypot(s.x - mx, s.y - my)
+        if d < best_d:
+            best, best_d = s, d
+    return best
+
+
+def draw_order_overlay(screen, match, selected):
+    """Order queues + selection ring drawn during freeze.
+
+    Each ordered player shows: a line from their position to the first
+    destination, further chained destinations, and a short arrow from every
+    destination that has a shoot aim.
+    """
+    for player in match.skaters:
+        if not player.ai_controlled or not player.order_queue:
+            continue
+        color = _ORDER_COLOR_USER if player.team == 'user' else _ORDER_COLOR_AI
+        px, py = player.x, player.y
+        for order in player.order_queue:
+            mx, my = order.move_to if order.move_to is not None else (px, py)
+            if order.move_to is not None:
+                pygame.draw.line(screen, color,
+                                 (int(px), int(py)), (int(mx), int(my)), 2)
+            pygame.draw.circle(screen, color, (int(mx), int(my)), _ORDER_DEST_R, 2)
+            if order.shoot_aim is not None:
+                ax, ay = order.shoot_aim
+                dist = math.hypot(ax - mx, ay - my)
+                if dist > 1:
+                    cap = min(dist, 70)
+                    ex = mx + (ax - mx) / dist * cap
+                    ey = my + (ay - my) / dist * cap
+                    _draw_arrow(screen, ORANGE, mx, my, ex, ey, width=2, head=10)
+            px, py = mx, my
+
+    if selected is not None:
+        pygame.draw.circle(screen, ORANGE,
+                           (int(selected.x), int(selected.y)),
+                           selected.radius + 6, 3)
+
+    draw_centered(screen, 18,
+                  "ORDERS: left-click=select/move  right-click=set shot aim"
+                  "  Shift+left=queue  X=clear",
+                  SCREEN_HEIGHT * 0.95, WHITE)
+
+
 def _draw_snapshot_marker(screen, x, y, radius, circle_color, number, label,
                            label_above=True):
     """Filled circle with jersey number and a name tag above or below."""
@@ -1803,6 +1881,7 @@ def game_loop(screen, settings, formation, spectator=False):
     playback = Playback()
     paused = False
     show_arrows = False
+    order_sel = None   # AI player currently selected for freeze ordering
     owed = 0.0  # simulation time the loop still has to run, in seconds
 
     while True:
@@ -1811,6 +1890,33 @@ def game_loop(screen, settings, formation, spectator=False):
         for event in hydra.events():
             if event.type == pygame.QUIT:
                 return 'QUIT'
+
+            # Freeze-mode order editor — mouse input only while frozen.
+            if (event.type == pygame.MOUSEBUTTONDOWN
+                    and playback.frozen and not paused and not match.finished):
+                mx, my = event.pos
+                threshold = match.settings.player_radius * 2.5
+                if event.button == 1:   # left-click: select player or set move order
+                    hit = _pick_ai_player(match.skaters, mx, my, threshold)
+                    if hit is not None:
+                        order_sel = hit
+                    elif order_sel is not None:
+                        order = PlayerOrder((mx, my))
+                        if pygame.key.get_mods() & pygame.KMOD_SHIFT:
+                            order_sel.order_queue.append(order)
+                        else:
+                            order_sel.order_queue = [order]
+                elif event.button == 3:  # right-click: set shoot aim on last order
+                    if order_sel is not None:
+                        if order_sel.order_queue:
+                            order_sel.order_queue[-1].shoot_aim = (mx, my)
+                        else:
+                            # No move order yet — shoot from current position.
+                            order_sel.order_queue = [PlayerOrder(None, (mx, my))]
+                elif event.button == 2:  # middle-click: clear this player's orders
+                    if order_sel is not None:
+                        order_sel.order_queue.clear()
+
             if event.type != pygame.KEYDOWN:
                 continue
 
@@ -1845,6 +1951,9 @@ def game_loop(screen, settings, formation, spectator=False):
                     return 'QUIT'
             elif not paused and not match.finished and event.key == pygame.K_SPACE:
                 playback.toggle_freeze()
+            elif playback.frozen and not paused and event.key == pygame.K_x:
+                if order_sel is not None:
+                    order_sel.order_queue.clear()
             elif not paused and event.key == pygame.K_f:
                 match.press_face_off()
             elif not match.finished and event.key == pygame.K_LEFT:
@@ -1872,6 +1981,8 @@ def game_loop(screen, settings, formation, spectator=False):
         match.draw(screen)
         if show_arrows and not match.finished:
             draw_intent_arrows(screen, match)
+        if playback.frozen and not paused and not match.finished:
+            draw_order_overlay(screen, match, order_sel)
         if match.finished:
             draw_game_over_overlay(screen, match)
         elif paused:

@@ -136,6 +136,22 @@ def simulate_puck(puck, steps):
             return
 
 
+class PlayerOrder:
+    """A freeze-time command: skate somewhere and optionally strike the puck.
+
+    If ``move_to`` is None the player holds position and waits for the puck.
+    If ``shoot_aim`` is None the player ignores the puck while moving.
+    The order is consumed once the player arrives (move orders) or strikes
+    (shoot-only orders).
+    """
+
+    __slots__ = ('move_to', 'shoot_aim')
+
+    def __init__(self, move_to, shoot_aim=None):
+        self.move_to = move_to      # (x, y) destination, or None to stay put
+        self.shoot_aim = shoot_aim  # (x, y) aim target for puck, or None
+
+
 class Puck:
     def __init__(self, settings, x=None, y=None):
         self.settings = settings
@@ -260,6 +276,8 @@ class Player:
         self.vy = 0.0
         self._prev_x = x
         self._prev_y = y
+        # Manual orders queued during freeze; executed FIFO.
+        self.order_queue = []
 
     @property
     def radius(self):
