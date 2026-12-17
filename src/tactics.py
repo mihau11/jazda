@@ -116,7 +116,7 @@ def lerp_point(ax, ay, bx, by, along):
     return ax + (bx - ax) * along, ay + (by - ay) * along
 
 
-def intercept(player, puck, steps=INTERCEPT_STEPS):
+def intercept(player, puck, steps=INTERCEPT_STEPS, path=None):
     """Earliest point on the puck's path this player can get to.
 
     Returns ``(frames, x, y)``. Skating to where the puck *will* be rather than
@@ -124,6 +124,11 @@ def intercept(player, puck, steps=INTERCEPT_STEPS):
     it up the ice forever. A puck that cannot be caught at all reports the cost
     of chasing the end of its path, which still ranks players sensibly against
     each other.
+
+    ``path`` is an optional pre-computed list of ``(frame, x, y)`` samples from
+    ``simulate_puck``.  Pass it when calling intercept for several players at
+    once: the puck trajectory is identical for all of them, so computing it once
+    and reusing it here cuts the work from N × steps down to steps.
     """
     reach = player.reach + puck.radius
     speed = max(player.speed, 1e-6)
@@ -131,8 +136,9 @@ def intercept(player, puck, steps=INTERCEPT_STEPS):
     if distance(player.x, player.y, x, y) <= reach:
         return 0.0, x, y
 
+    source = path if path is not None else simulate_puck(puck, steps)
     frame = 0
-    for frame, x, y in simulate_puck(puck, steps):
+    for frame, x, y in source:
         gap = distance(player.x, player.y, x, y) - reach
         if gap <= speed * frame:
             return float(frame), x, y
@@ -259,6 +265,10 @@ class TeamBrain:
         return self.directives
 
     def _decide(self, puck, side, opponents, opponent_goalie, now):
+        # Simulate the puck path once for the whole decision cycle.
+        # intercept() is called for every eligible player; without this cache
+        # each call re-runs the physics from scratch (N players × steps each).
+        self._puck_path = list(simulate_puck(puck, min(INTERCEPT_STEPS, 45)))
         self.phase = self._read_phase(puck, side, opponents, now)
         self.roles = self._assign_roles(puck, side, opponents, now)
         self.directives = self._orders(puck, side, opponents, opponent_goalie)
@@ -397,7 +407,8 @@ class TeamBrain:
         """
         # Weighted by how keen each skater is to go: a grinder gets there
         # first on a tie, a stay-at-home defenceman lets somebody else have it.
-        costs = {player: intercept(player, puck)[0] * self._chase_weight(player)
+        path = getattr(self, '_puck_path', None)
+        costs = {player: intercept(player, puck, path=path)[0] * self._chase_weight(player)
                  for player in self._eligible_chasers(puck, side)}
         quickest = min(costs, key=costs.get)
 
@@ -551,7 +562,7 @@ class TeamBrain:
         return Directive(role, self._rear_guard_slot(puck), SLOT_SPEED_FACTOR)
 
     def _chase_directive(self, player, puck, side, opponents, opponent_goalie):
-        _, x, y = intercept(player, puck)
+        _, x, y = intercept(player, puck, path=getattr(self, '_puck_path', None))
         if self.phase == DEFEND:
             # Take the lane away from the carrier rather than chase their back.
             carrier = nearest(opponents, puck.x, puck.y)
